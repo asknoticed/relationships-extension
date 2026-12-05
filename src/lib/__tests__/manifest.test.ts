@@ -17,7 +17,13 @@ describe("manifest", () => {
       "*://*.twitter.com/*",
     ]);
     expect(manifest).not.toHaveProperty("optional_host_permissions");
-    expect(manifest.externally_connectable.matches).toEqual(["https://*.noticed.so/*"]);
+    // asknoticed.com pages may message the extension (NT-340). Messaging needs
+    // no host permission, so this adds no install prompt.
+    expect(manifest.externally_connectable.matches).toEqual([
+      "https://*.noticed.so/*",
+      "https://asknoticed.com/*",
+      "https://www.asknoticed.com/*",
+    ]);
     expect(manifest.permissions).toEqual(expect.arrayContaining(["storage", "alarms", "cookies"]));
   });
 
