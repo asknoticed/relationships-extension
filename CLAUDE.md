@@ -5,7 +5,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## What this is
 
 `noticed Relationships` — a Manifest V3 browser extension that imports a user's **own first-degree
-LinkedIn connections** into their [noticed](https://www.noticed.so) account. This repo is the extension
+LinkedIn connections** into their [noticed](https://asknoticed.com) account. This repo is the extension
 **client only**; the noticed backend it talks to (`/x/connect`, `/x/sync`, `/api/sync/runs`,
 `/api/linkedin/import/extension`, the recipe endpoint) lives in the separate `noticedso/noticed` monorepo.
 
