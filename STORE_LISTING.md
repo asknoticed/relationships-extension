@@ -56,12 +56,12 @@ releases auto-publish — see [PUBLISHING.md](./PUBLISHING.md).
   - I do not sell or transfer user data to third parties outside of approved use cases. ✅
   - I do not use or transfer user data for purposes unrelated to my item's single purpose. ✅
   - I do not use or transfer user data to determine creditworthiness or for lending purposes. ✅
-- **Privacy policy URL (REQUIRED):** `https://www.noticed.so/privacy` — the policy includes §5
+- **Privacy policy URL (REQUIRED):** `https://asknoticed.com/privacy` — the policy includes §5
   "Browser extension (noticed Relationships)" covering this data handling (added in noticed monorepo
   PR #485; confirm it's deployed before submitting).
 
 ## To do before submit (human)
-1. **Privacy policy** — confirm `noticed.so/privacy` is live with §5 (PR #485 deployed).
+1. **Privacy policy** — confirm `asknoticed.com/privacy` is live with §5 (PR #485 deployed).
 2. **Account page** — Trader declaration = Trader; add a public contact email + postal address (shown publicly for traders).
 3. **Trusted testers (recommended)** — add your email under Account → Trusted testers and publish to testers first for a private install check.
 4. Upload the release ZIP, fill the tabs above, submit for review.

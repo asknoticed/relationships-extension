@@ -1,6 +1,6 @@
 # noticed Relationships
 
-A browser extension that imports **your own LinkedIn connections** into your [noticed](https://www.noticed.so) account — quickly and privately, right from your browser.
+A browser extension that imports **your own LinkedIn connections** into your [noticed](https://asknoticed.com) account — quickly and privately, right from your browser.
 
 It's built in the open so you can verify exactly what it does.
 
@@ -16,7 +16,7 @@ It's built in the open so you can verify exactly what it does.
 - The extension holds **no password and no noticed login** — it uses your existing signed-in noticed session.
 - Your LinkedIn session cookie is read **only in your browser** to authenticate the request as you; it is **never sent to noticed or stored**.
 - We never sell or share your data, or use it to train AI.
-- Full policy: <https://www.noticed.so/privacy>
+- Full policy: <https://asknoticed.com/privacy>
 
 ## How it's built for trust
 
