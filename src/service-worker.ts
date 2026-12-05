@@ -101,6 +101,30 @@ export function isNoticedOrigin(origin: string | null | undefined): boolean {
   }
 }
 
+/**
+ * noticed's web app moved to asknoticed.com (NT-340). Its pages there may
+ * message the extension, but the account origin stays www.noticed.so: the
+ * extension's host permission covers only noticed.so, and noticed mirrors the
+ * asknoticed.com session onto it.
+ */
+const ASKNOTICED_HOSTS = new Set(["asknoticed.com", "www.asknoticed.com"]);
+const ACCOUNT_ORIGIN_FOR_ASKNOTICED = "https://www.noticed.so";
+
+/** The account origin for a message from a first-party page, or null for anyone else. */
+export function accountOriginForSender(origin: string | null | undefined): string | null {
+  if (!origin) return null;
+  if (isNoticedOrigin(origin)) return origin;
+  try {
+    const url = new URL(origin);
+    if (url.protocol === "https:" && url.port === "" && ASKNOTICED_HOSTS.has(url.hostname)) {
+      return ACCOUNT_ORIGIN_FOR_ASKNOTICED;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 // ── Toolbar button ───────────────────────────────────────────────────────────
 
 /** Where people manage the extension's accounts: noticed's Connectors page. */
@@ -2249,9 +2273,9 @@ export function registerListeners(): void {
   });
 
   chrome.runtime.onMessageExternal.addListener((message, sender, sendResponse) => {
-    const origin = senderOrigin(sender);
-    if (!isNoticedOrigin(origin)) return;
-    void handleExternal(message as ExternalMessage, origin as string, sendResponse);
+    const origin = accountOriginForSender(senderOrigin(sender));
+    if (!origin) return;
+    void handleExternal(message as ExternalMessage, origin, sendResponse);
     return true;
   });
 
