@@ -40,6 +40,17 @@ describe("applyFieldMap", () => {
     expect(out[0].profileUrl).toBe("keep");
   });
 
+  it("reads the photo frame only when the recipe asks, null for no frame", () => {
+    const page = { elements: [
+      { m: { publicIdentifier: "hiring", profilePicture: { frameType: "HIRING" } } },
+      { m: { publicIdentifier: "plain", profilePicture: {} } },
+    ] };
+    const framed = applyFieldMap(page, { ...fieldMap, frameType: "m.profilePicture.frameType" } as any);
+    expect(framed.map((c) => c.frameType)).toEqual(["HIRING", null]);
+    // An older recipe (or X) does not read frames: the field stays absent.
+    expect(applyFieldMap(page, fieldMap as any)[0]).not.toHaveProperty("frameType");
+  });
+
   it("returns [] when the elements path is absent", () => {
     expect(applyFieldMap({}, fieldMap as any)).toEqual([]);
   });

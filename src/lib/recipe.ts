@@ -7,6 +7,8 @@ export type ScanConnection = {
   pictureUrl: string | null;
   /** A stable external id (X rest_id) when profileUrl is a handle. Null elsewhere. */
   externalId?: string | null;
+  /** LinkedIn photo frame (HIRING, OPEN_TO_WORK); null for none. Present only when the recipe reads frames. */
+  frameType?: string | null;
 };
 
 export type FieldMap = {
@@ -19,6 +21,8 @@ export type FieldMap = {
   pictureRootUrl?: string;
   pictureArtifactsPath?: string;
   externalId?: string;
+  /** Element-relative path to the photo frame (LinkedIn `profilePicture.frameType`). */
+  frameType?: string;
 };
 
 export function getByPath(obj: unknown, path: string): unknown {
@@ -209,6 +213,11 @@ export function applyFieldMap(page: unknown, fieldMap: FieldMap): ScanConnection
       externalId: fieldMap.externalId
         ? toStringOrNull(getByPath(element, fieldMap.externalId))
         : null,
+      // Sent only when the recipe reads frames, so the server can tell "no
+      // frame" (null) from "frames not read" (absent).
+      ...(fieldMap.frameType
+        ? { frameType: toStringOrNull(getByPath(element, fieldMap.frameType)) }
+        : {}),
     });
   }
   return out;

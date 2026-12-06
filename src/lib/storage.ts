@@ -58,6 +58,8 @@ export type ScanRecipe = {
     pictureArtifactsPath?: string;
     /** A stable external id (X rest_id) when profileUrl is a handle. */
     externalId?: string;
+    /** LinkedIn photo frame path (`profilePicture.frameType`). */
+    frameType?: string;
   };
   /** Two+ lists to scan and INTERSECT into connections (X mutual follows). When
    *  present, these REPLACE the single top-level list. */
