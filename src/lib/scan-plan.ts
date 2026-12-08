@@ -14,6 +14,9 @@ import { mergeXProfiles, type XProfile } from "./x-profile";
  * the owner's own profile JSON (LinkedIn) and the owner's tweet edge rows (X).
  * Both are optional — a failed side-pass never blocks the connections import.
  */
+/** Most profiles one X upload carries; the rest fall back to noticed's lookup. */
+export const MAX_X_PROFILES = 20_000;
+
 export type ScanExtras = {
   ownerAccount?: { memberId: string; username: string };
   messageHistory?: { version: 1; complete: true };
@@ -116,8 +119,11 @@ export function assembleScanPayload(
     const mentions = extras.tweetEdges ?? [];
     // Public profiles for mutuals (from the follow lists) and DM counterparts,
     // so noticed can show names, bios and locations without a paid lookup.
-    const profiles = mergeXProfiles([
-      connections.flatMap((c) => {
+    // Follow-list rows carry the extra fields only under a recipe that maps
+    // them; without it a row is a partial profile, so it is not sent.
+    const fromFollows = recipe.xUserFieldMap ? connections : [];
+    const merged = mergeXProfiles([
+      fromFollows.flatMap((c) => {
         const accountId = c.externalId ?? "";
         if (!/^\d+$/.test(accountId)) return [];
         const profile: XProfile = { accountId };
@@ -128,6 +134,13 @@ export function assembleScanPayload(
       }),
       extras.xProfiles ?? [],
     ]);
+    // Bounded so a very large follow graph cannot push the upload past its
+    // limit; DM counterparts go first.
+    const dmIds = new Set((extras.xProfiles ?? []).map((p) => p.accountId));
+    const profiles = [
+      ...merged.filter((p) => dmIds.has(p.accountId)),
+      ...merged.filter((p) => !dmIds.has(p.accountId)),
+    ].slice(0, MAX_X_PROFILES);
     return {
       ingestPath,
       payload: { source, mutuals, messages: msgs, mentions, ownerAccountId: selfId,

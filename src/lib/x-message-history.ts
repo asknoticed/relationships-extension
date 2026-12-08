@@ -106,12 +106,12 @@ export async function scanXMessageHistory(opts: {
   const inboxStatus = state.inboxStatus ??= {};
   const profiles = state.profiles ??= {};
   // Legacy pages carry each participant's public profile in a `users` map.
-  const collectUsers = (raw: unknown) => {
+  const collectUsers = (raw: unknown, counterparts: Set<string>) => {
     const map = opts.config.userFieldMap;
     if (!map || !raw || typeof raw !== "object" || Array.isArray(raw)) return;
     for (const user of Object.values(raw as Record<string, unknown>)) {
       const profile = extractXUser(user, map);
-      if (!profile || profile.accountId === opts.ownerId) continue;
+      if (!profile || !counterparts.has(profile.accountId)) continue;
       if (!profiles[profile.accountId] && Object.keys(profiles).length >= 10_000) continue;
       profiles[profile.accountId] = { ...profiles[profile.accountId], ...profile };
     }
@@ -147,7 +147,18 @@ export async function scanXMessageHistory(opts: {
     state.jobs.push({ kind: "conversation", conversation: id, cursor: entries.length ? minimum(entries) : "9223372036854775807" });
   };
   const legacyEntries = (page: Record<string, unknown>, timeline?: Job["timeline"]) => {
-    collectUsers(page.users);
+    // Only 1:1 counterparts on this page; group participants are never kept.
+    const pageCounterparts = new Set<string>();
+    for (const raw of Array.isArray(page.entries) ? page.entries : []) {
+      const id = text((raw as { message?: { conversation_id?: unknown } } | null)?.message?.conversation_id);
+      const other = counterpart(id, opts.ownerId);
+      if (other) pageCounterparts.add(other);
+    }
+    for (const id of Object.keys(page.conversations && typeof page.conversations === "object" ? page.conversations : {})) {
+      const other = counterpart(id, opts.ownerId);
+      if (other) pageCounterparts.add(other);
+    }
+    collectUsers(page.users, pageCounterparts);
     for (const raw of array(page.entries ?? [])) {
       const entry = object(raw);
       if (!entry.message) continue;

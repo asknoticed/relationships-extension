@@ -205,7 +205,7 @@ it("carries the observed source owner without confusing it with the noticed acco
 describe("X profiles in the payload", () => {
   it("sends one public profile per mutual and DM counterpart, merged", () => {
     const bob: ScanConnection = { ...conn("bob", "2"), firstName: "Bob", headline: "Builder", xProfile: { location: "Lisbon", followersCount: 5 } };
-    const out = assembleScanPayload(xRecipe, [[bob], [bob]], [], "owner-99", {
+    const out = assembleScanPayload({ ...xRecipe, xUserFieldMap: { accountId: "id_str" } }, [[bob], [bob]], [], "owner-99", {
       xProfiles: [{ accountId: "2", profileImageUrl: "https://pbs.twimg.com/b.jpg" }, { accountId: "7", handle: "cat", name: "Cat" }],
     });
     expect(out.payload.profiles).toEqual([
@@ -219,4 +219,21 @@ describe("X profiles in the payload", () => {
     const out = assembleScanPayload(liRecipe, [[conn("jane")]], [], "self", { xProfiles: [{ accountId: "7" }] });
     expect(out.payload).not.toHaveProperty("profiles");
   });
+
+  it("sends no follow-list profiles under a recipe that does not map them", () => {
+    const bob: ScanConnection = { ...conn("bob", "2"), firstName: "Bob" };
+    const out = assembleScanPayload(xRecipe, [[bob], [bob]], [], "owner-99", { xProfiles: [{ accountId: "7", name: "Cat" }] });
+    expect(out.payload.profiles).toEqual([{ accountId: "7", name: "Cat" }]);
+  });
+
+  it("caps profiles, keeping DM counterparts first", () => {
+    const many = Array.from({ length: 20_001 }, (_, i) => ({ ...conn(`h${i}`, String(i + 100)), firstName: "N" }));
+    const out = assembleScanPayload({ ...xRecipe, xUserFieldMap: { accountId: "id_str" } }, [many, many], [], "owner-99", {
+      xProfiles: [{ accountId: "7", name: "Cat" }],
+    });
+    const profiles = out.payload.profiles as Array<{ accountId: string }>;
+    expect(profiles).toHaveLength(20_000);
+    expect(profiles[0]!.accountId).toBe("7");
+  });
 });
+

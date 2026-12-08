@@ -194,5 +194,6 @@ describe("X DM counterpart profiles", () => {
     await scanXMessageHistory({ ...base, config: { ...config, userFieldMap }, fetchJson: transport(pages), onPage: async (c) => { checkpoints.push(c); } });
     expect(checkpoints.at(-1)!.profiles?.["20"]).toMatchObject({ name: "Bea" });
     expect(checkpoints.at(-1)!.profiles).not.toHaveProperty("10");
+    expect(checkpoints.at(-1)!.profiles).not.toHaveProperty("30");
   });
 });
