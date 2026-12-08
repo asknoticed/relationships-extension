@@ -201,3 +201,22 @@ it("carries the observed source owner without confusing it with the noticed acco
   const out = assembleScanPayload(liRecipe, [], [], ownerAccount.memberId, { ownerAccount });
   expect(out.payload.ownerAccount).toEqual(ownerAccount);
 });
+
+describe("X profiles in the payload", () => {
+  it("sends one public profile per mutual and DM counterpart, merged", () => {
+    const bob: ScanConnection = { ...conn("bob", "2"), firstName: "Bob", headline: "Builder", xProfile: { location: "Lisbon", followersCount: 5 } };
+    const out = assembleScanPayload(xRecipe, [[bob], [bob]], [], "owner-99", {
+      xProfiles: [{ accountId: "2", profileImageUrl: "https://pbs.twimg.com/b.jpg" }, { accountId: "7", handle: "cat", name: "Cat" }],
+    });
+    expect(out.payload.profiles).toEqual([
+      { accountId: "2", handle: "bob", name: "Bob", description: "Builder", location: "Lisbon", followersCount: 5, profileImageUrl: "https://pbs.twimg.com/b.jpg" },
+      { accountId: "7", handle: "cat", name: "Cat" },
+    ]);
+    expect(out.count).toBe(1);
+  });
+
+  it("leaves profiles out of LinkedIn payloads", () => {
+    const out = assembleScanPayload(liRecipe, [[conn("jane")]], [], "self", { xProfiles: [{ accountId: "7" }] });
+    expect(out.payload).not.toHaveProperty("profiles");
+  });
+});

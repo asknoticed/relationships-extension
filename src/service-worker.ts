@@ -1118,6 +1118,7 @@ export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResul
             if (!history.complete) return { ok: true, note: "history-in-progress" };
             results.messages = history.messages;
             results.messageHistory = { version: 1, complete: true };
+            results.xProfiles = history.profiles;
           } catch (error) {
             if (error instanceof ScanSupersededError) throw error;
             const current = await getState();
@@ -1180,7 +1181,7 @@ export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResul
             });
             if (!res.ok) throw new Error(`scan page fetch failed: ${res.status}`);
             const json = await res.json();
-            const items = applyFieldMap(json, recipe.fieldMap);
+            const items = applyFieldMap(json, recipe.fieldMap, recipe.xUserFieldMap);
             const raw = getByPath(json, recipe.fieldMap.elementsPath);
             const rawCount = Array.isArray(raw) ? raw.length : 0;
             const nextCursor = phase.cursorPath ? normalizeCursor(getByPath(json, phase.cursorPath)) : undefined;
@@ -1244,7 +1245,7 @@ export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResul
     // NT-63 best-effort owner side-passes, AFTER the connection/message phases so
     // a failure here can never abort a completed connections scan. Each is wrapped
     // so a throw degrades to "no extra" rather than wedging the scan.
-    const extras: ScanExtras = { messageHistory: results.messageHistory, ownerAccount };
+    const extras: ScanExtras = { messageHistory: results.messageHistory, ownerAccount, xProfiles: results.xProfiles };
     await assertCurrent();
     if (recipe.ownerProfile) {
       extras.ownerProfile = await runOwnerProfilePass(recipe, headers, fetchImpl).catch(() => undefined);

@@ -1,9 +1,12 @@
 import { decodeChatEvent, type ChatEventMetadata } from "./x-chat-metadata";
 import { toIso, type ScanMessage } from "./recipe";
+import { extractXUser, type XProfile, type XUserFieldMap } from "./x-profile";
 
 export type XHistoryConfig = {
   initialPath: string; inboxPath: string; requestsPath: string; conversationPath: string;
   legacyInitialPath: string; legacyInboxPath: string; legacyConversationPath: string;
+  /** Paths into each user of a legacy page's `users` map. Absent: no profiles. */
+  userFieldMap?: XUserFieldMap;
 };
 type Job = {
   kind: "initial" | "inbox" | "requests" | "conversation" | "legacyInitial" | "legacyInbox" | "legacyConversation";
@@ -21,6 +24,8 @@ export type XHistoryCheckpoint = {
   excluded: string[];
   visited: string[];
   inboxStatus?: Record<string, "pending" | "inbox">;
+  /** Public profiles seen in legacy `users` maps, by account id. Never the owner. */
+  profiles?: Record<string, XProfile>;
 };
 function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("x_history_invalid_response");
@@ -87,7 +92,7 @@ export async function scanXMessageHistory(opts: {
   sleep: (ms: number) => Promise<void>; jitter: () => number;
   checkpoint?: XHistoryCheckpoint;
   onPage?: (checkpoint: XHistoryCheckpoint) => Promise<void>;
-}): Promise<{ complete: boolean; messages: ScanMessage[] }> {
+}): Promise<{ complete: boolean; messages: ScanMessage[]; profiles: XProfile[] }> {
   if (!/^\d+$/.test(opts.ownerId)) throw new Error("x_history_owner_required");
   if (opts.checkpoint && (opts.checkpoint.version !== 1 || opts.checkpoint.ownerId !== opts.ownerId)) throw new Error("x_history_account_changed");
   // Old checkpoints already collapsed same-time messages; rescan instead of
@@ -99,6 +104,18 @@ export async function scanXMessageHistory(opts: {
     messages: {}, conversations: [], excluded: [], visited: [], inboxStatus: {},
   };
   const inboxStatus = state.inboxStatus ??= {};
+  const profiles = state.profiles ??= {};
+  // Legacy pages carry each participant's public profile in a `users` map.
+  const collectUsers = (raw: unknown) => {
+    const map = opts.config.userFieldMap;
+    if (!map || !raw || typeof raw !== "object" || Array.isArray(raw)) return;
+    for (const user of Object.values(raw as Record<string, unknown>)) {
+      const profile = extractXUser(user, map);
+      if (!profile || profile.accountId === opts.ownerId) continue;
+      if (!profiles[profile.accountId] && Object.keys(profiles).length >= 10_000) continue;
+      profiles[profile.accountId] = { ...profiles[profile.accountId], ...profile };
+    }
+  };
   const add = (id: string, sender: string, time: string, messageId: string, sequenceId?: string, legacyEventId?: string) => {
     const other = counterpart(id, opts.ownerId);
     if (!other || state.excluded.includes(other)) return;
@@ -130,6 +147,7 @@ export async function scanXMessageHistory(opts: {
     state.jobs.push({ kind: "conversation", conversation: id, cursor: entries.length ? minimum(entries) : "9223372036854775807" });
   };
   const legacyEntries = (page: Record<string, unknown>, timeline?: Job["timeline"]) => {
+    collectUsers(page.users);
     for (const raw of array(page.entries ?? [])) {
       const entry = object(raw);
       if (!entry.message) continue;
@@ -235,7 +253,7 @@ export async function scanXMessageHistory(opts: {
     await opts.onPage?.(structuredClone(state));
     if (state.jobs.length) await opts.sleep(opts.jitter());
   }
-  if (state.jobs.length) return { complete: false, messages: [] };
+  if (state.jobs.length) return { complete: false, messages: [], profiles: [] };
   const observed = Object.values(state.messages).filter((m) => !state.excluded.includes(m.counterpart));
   // X Chat can expose the client message ID separately from the sequence.
   // Bridge to the legacy envelope only on shared provider identity and compatible metadata.
@@ -276,7 +294,8 @@ export async function scanXMessageHistory(opts: {
     const set = directions.get(m.counterpart) ?? new Set<string>();
     set.add(m.direction); directions.set(m.counterpart, set);
   }
-  return { complete: true, messages: observations.map((m) => ({
+  const counterparts = new Set(observations.map((m) => m.counterpart));
+  return { complete: true, profiles: Object.values(profiles).filter((p) => counterparts.has(p.accountId)), messages: observations.map((m) => ({
     messageId: m.messageId, conversationId: m.conversationId,
     ...(m.legacyMessageId ? { legacyMessageId: m.legacyMessageId } : {}),
     counterpartProfileUrl: m.counterpart, lastMessageAt: m.time, direction: m.direction,

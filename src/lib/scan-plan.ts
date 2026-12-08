@@ -7,6 +7,7 @@
 import type { ScanConnection, ScanMessage } from "./recipe";
 import type { XTweetEdgeRow } from "./message-extract";
 import type { ScanRecipe } from "./storage";
+import { mergeXProfiles, type XProfile } from "./x-profile";
 
 /**
  * Best-effort side-pass outputs threaded into the final payload (NT-63):
@@ -18,6 +19,8 @@ export type ScanExtras = {
   messageHistory?: { version: 1; complete: true };
   ownerProfile?: Record<string, unknown>;
   tweetEdges?: XTweetEdgeRow[];
+  /** X public profiles seen outside the follow lists (DM counterparts). */
+  xProfiles?: XProfile[];
 };
 
 /** One step of a scan: a connection list to walk, or the messages pass. */
@@ -111,9 +114,24 @@ export function assembleScanPayload(
     // server maps them into interaction signal. Always present (empty by default)
     // so the ingest shape is stable.
     const mentions = extras.tweetEdges ?? [];
+    // Public profiles for mutuals (from the follow lists) and DM counterparts,
+    // so noticed can show names, bios and locations without a paid lookup.
+    const profiles = mergeXProfiles([
+      connections.flatMap((c) => {
+        const accountId = c.externalId ?? "";
+        if (!/^\d+$/.test(accountId)) return [];
+        const profile: XProfile = { accountId };
+        if (c.profileUrl) profile.handle = c.profileUrl;
+        if (c.firstName) profile.name = c.firstName;
+        if (c.headline) profile.description = c.headline;
+        return [{ ...profile, ...c.xProfile }];
+      }),
+      extras.xProfiles ?? [],
+    ]);
     return {
       ingestPath,
       payload: { source, mutuals, messages: msgs, mentions, ownerAccountId: selfId,
+        ...(profiles.length > 0 ? { profiles } : {}),
         ...(extras.messageHistory ? { messageHistory: extras.messageHistory } : {}),
       },
       count: mutuals.length + msgs.length,
