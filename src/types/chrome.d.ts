@@ -19,6 +19,7 @@ declare const chrome: {
       [unknown, { id?: string; origin?: string; url?: string }, SendResponse]
     >;
     onInstalled: ChromeEvent<[{ reason: string; previousVersion?: string }]>;
+    onStartup: ChromeEvent<[]>;
   };
   storage: {
     local: {
@@ -46,7 +47,7 @@ declare const chrome: {
   };
   tabs: {
     create(createProperties: { url?: string; active?: boolean }): Promise<{ id?: number; url?: string }>;
-    get(tabId: number): Promise<{ id?: number; url?: string; pendingUrl?: string }>;
+    get(tabId: number): Promise<{ id?: number; windowId?: number; url?: string; pendingUrl?: string }>;
     remove(tabId: number): Promise<void>;
     query(queryInfo: { url?: string | string[] }): Promise<Array<{ id?: number; windowId?: number; url?: string }>>;
     update(tabId: number, updateProperties: { active?: boolean }): Promise<{ id?: number }>;

@@ -1,5 +1,32 @@
 // A typed fake implementing the subset of the chrome.* extension APIs we use.
 // No real browser APIs are touched; everything is in-memory and resettable.
+import manifest from "../../manifest.json";
+
+/**
+ * Chrome reports a tab's `url`/`pendingUrl` only for hosts the extension has a
+ * host permission for (it has no `tabs` permission). The fake does the same, so
+ * no test can depend on seeing a noticed page's URL (NT-379).
+ */
+function urlVisible(url: string | undefined): boolean {
+  if (!url) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  return manifest.host_permissions.some((pattern) => {
+    const match = /^(\*|https?):\/\/([^/]+)\//.exec(pattern);
+    if (!match) return false;
+    const [, scheme, host] = match;
+    if (scheme !== "*" && `${scheme}:` !== parsed.protocol) return false;
+    if (host!.startsWith("*.")) {
+      const bare = host!.slice(2);
+      return parsed.hostname === bare || parsed.hostname.endsWith(`.${bare}`);
+    }
+    return parsed.hostname === host;
+  });
+}
 
 type Listener<T extends unknown[]> = (...args: T) => void;
 
@@ -34,6 +61,7 @@ export interface ChromeMock {
     onMessage: FakeEvent<[unknown, unknown, (response?: unknown) => void]>;
     onMessageExternal: FakeEvent<[unknown, unknown, (response?: unknown) => void]>;
     onInstalled: FakeEvent<[{ reason: string; previousVersion?: string }]>;
+    onStartup: FakeEvent<[]>;
   };
   storage: {
     local: {
@@ -63,6 +91,8 @@ export interface ChromeMock {
     remove: (tabId: number) => Promise<void>;
     query: (queryInfo: { url?: string | string[] }) => Promise<Array<{ id?: number; windowId?: number; url?: string }>>;
     update: (tabId: number, updateProperties: { active?: boolean }) => Promise<{ id: number }>;
+    onRemoved: FakeEvent<[number, unknown]>;
+    onUpdated: FakeEvent<[number, { status?: string; url?: string }, unknown]>;
   };
   windows: {
     update: (windowId: number, updateInfo: { focused?: boolean }) => Promise<{ id: number }>;
@@ -102,6 +132,7 @@ function createChromeMock(): ChromeMock {
       onMessage: createEvent(),
       onMessageExternal: createEvent(),
       onInstalled: createEvent(),
+      onStartup: createEvent(),
     },
     storage: { local },
     alarms: (() => {
@@ -134,12 +165,16 @@ function createChromeMock(): ChromeMock {
       },
       onAdded: createEvent(),
     },
-    tabs: {
+    tabs: (() => {
+      const opened = new Map<number, string | undefined>();
+      return {
       async create(createProperties: { url?: string; active?: boolean }): Promise<{ id: number; url?: string }> {
-        return { id: 1, url: createProperties.url };
+        opened.set(1, createProperties.url);
+        return { id: 1, ...(urlVisible(createProperties.url) ? { url: createProperties.url } : {}) };
       },
       async get(tabId: number): Promise<{ id: number; url?: string }> {
-        return { id: tabId };
+        const url = opened.get(tabId);
+        return { id: tabId, ...(urlVisible(url) ? { url } : {}) };
       },
       async remove(_tabId: number): Promise<void> {},
       async query(_queryInfo: { url?: string | string[] }): Promise<Array<{ id?: number; windowId?: number; url?: string }>> {
@@ -148,7 +183,10 @@ function createChromeMock(): ChromeMock {
       async update(tabId: number, _updateProperties: { active?: boolean }): Promise<{ id: number }> {
         return { id: tabId };
       },
-    },
+      onRemoved: createEvent<[number, unknown]>(),
+      onUpdated: createEvent<[number, { status?: string; url?: string }, unknown]>(),
+      };
+    })(),
     windows: {
       async update(windowId: number, _updateInfo: { focused?: boolean }): Promise<{ id: number }> {
         return { id: windowId };

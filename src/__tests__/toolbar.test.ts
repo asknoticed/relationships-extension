@@ -20,14 +20,15 @@ describe("toolbar button", () => {
     chrome.action.onClicked.dispatch({ id: 9 });
     await settle();
     expect(request).toHaveBeenCalledWith({ origins: SOURCE_ORIGINS });
-    expect(create).toHaveBeenCalledWith({ url: "https://www.noticed.so/connectors" });
+    expect(create).toHaveBeenCalledWith({ url: "https://asknoticed.com/connectors" });
   });
 
   it("focuses a connection page that is already open instead of opening another", async () => {
     const chrome = getChrome();
-    vi.spyOn(chrome.tabs, "query").mockResolvedValue([
-      { id: 4, windowId: 2, url: "https://www.noticed.so/connectors?preview=connectors" },
-    ]);
+    // Chrome hides asknoticed.com tab URLs from the extension, so it tracks the
+    // Connectors tab by id: here, the one it opened on a previous click.
+    await chrome.storage.local.set({ connectorsTab: { id: 4, seenAt: Date.now() } });
+    vi.spyOn(chrome.tabs, "get").mockResolvedValue({ id: 4, windowId: 2 } as { id: number });
     const update = vi.spyOn(chrome.tabs, "update");
     const focus = vi.spyOn(chrome.windows, "update");
     const create = vi.spyOn(chrome.tabs, "create");
@@ -39,19 +40,54 @@ describe("toolbar button", () => {
     expect(create).not.toHaveBeenCalled();
   });
 
-  it("opens the noticed origin the extension was paired from, never another site", async () => {
+  it("focuses the Connectors tab even after it sat in the background, since hidden tabs stop polling", async () => {
+    const chrome = getChrome();
+    await chrome.storage.local.set({ connectorsTab: { id: 4, seenAt: Date.now() - 60 * 60_000 } });
+    vi.spyOn(chrome.tabs, "get").mockResolvedValue({ id: 4, windowId: 2 } as { id: number });
+    const update = vi.spyOn(chrome.tabs, "update");
+    const create = vi.spyOn(chrome.tabs, "create");
+    sw.registerListeners();
+    chrome.action.onClicked.dispatch({ id: 9 });
+    await settle();
+    expect(update).toHaveBeenCalledWith(4, { active: true });
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it("opens a new connection page when the remembered tab has closed", async () => {
+    const chrome = getChrome();
+    await chrome.storage.local.set({ connectorsTab: { id: 4, seenAt: Date.now() } });
+    vi.spyOn(chrome.tabs, "get").mockRejectedValue(new Error("No tab with id: 4"));
+    const create = vi.spyOn(chrome.tabs, "create");
+    sw.registerListeners();
+    chrome.action.onClicked.dispatch({ id: 9 });
+    await settle();
+    expect(create).toHaveBeenCalledWith({ url: "https://asknoticed.com/connectors" });
+    expect((await chrome.storage.local.get(null)).connectorsTab).toMatchObject({ id: 1 });
+  });
+
+  it("opens asknoticed.com whichever noticed page paired, and never another site", async () => {
     const chrome = getChrome();
     const create = vi.spyOn(chrome.tabs, "create");
     sw.registerListeners();
     await chrome.storage.local.set({ noticedOrigin: "https://app.noticed.so" });
     chrome.action.onClicked.dispatch({ id: 9 });
     await settle();
-    expect(create).toHaveBeenLastCalledWith({ url: "https://app.noticed.so/connectors" });
+    expect(create).toHaveBeenLastCalledWith({ url: "https://asknoticed.com/connectors" });
 
-    await chrome.storage.local.set({ noticedOrigin: "https://evil.example" });
+    await chrome.storage.local.set({ noticedOrigin: "https://evil.example", connectorsTab: null });
     chrome.action.onClicked.dispatch({ id: 9 });
     await settle();
-    expect(create).toHaveBeenLastCalledWith({ url: "https://www.noticed.so/connectors" });
+    expect(create).toHaveBeenLastCalledWith({ url: "https://asknoticed.com/connectors" });
+  });
+
+  it("opens the local web app in a development build paired from it", async () => {
+    const chrome = getChrome();
+    const create = vi.spyOn(chrome.tabs, "create");
+    sw.registerListeners();
+    await chrome.storage.local.set({ noticedOrigin: "http://localhost:3011" });
+    chrome.action.onClicked.dispatch({ id: 9 });
+    await settle();
+    expect(create).toHaveBeenLastCalledWith({ url: "http://localhost:3011/connectors" });
   });
 
   it("asks for access synchronously in the click, before anything else can end the gesture", () => {
@@ -70,7 +106,7 @@ describe("toolbar button", () => {
     sw.registerListeners();
     chrome.action.onClicked.dispatch({ id: 9 });
     await settle();
-    expect(create).toHaveBeenCalledWith({ url: "https://www.noticed.so/connectors" });
+    expect(create).toHaveBeenCalledWith({ url: "https://asknoticed.com/connectors" });
   });
 });
 

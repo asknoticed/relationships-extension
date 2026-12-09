@@ -3,17 +3,15 @@
  *
  * Recipes are served live by noticed so endpoint drift (LinkedIn rotates its
  * GraphQL `queryId`s) can be fixed server-side without shipping a new extension.
- * They reach the extension by two paths:
+ * They reach the extension by one path: `pair` — a first-party noticed page
+ * GETs `RECIPE_PATH` and hands the body to the service worker over
+ * `chrome.runtime.sendMessage`. From 1.6.0 (NT-379) the service worker never
+ * fetches noticed itself: when a scan fails it sets `needsRecipe`, and the next
+ * signed-in noticed page re-pairs with a fresh recipe.
  *
- *   1. `pair` — a first-party noticed page GETs `RECIPE_PATH` and hands the body
- *      to the service worker over `chrome.runtime.sendMessage`.
- *   2. the START of a scan — the service worker GETs `RECIPE_PATH` itself (the
- *      required `https://*.noticed.so/*` host permission + `credentials:"include"`
- *      carry the user's session), so a scan never runs on a stale recipe.
- *
- * Both paths land on `toRecipeRecord(recipeList(...))` — ONE mapping from the
+ * Pairing lands on `toRecipeRecord(recipeList(...))` — ONE mapping from the
  * served shape (`recipes` is an ARRAY) to the stored shape (a RECORD keyed by
- * source), so the two can never drift.
+ * source).
  */
 import type { ScanRecipe } from "./storage";
 import type { XHistoryConfig } from "./x-message-history";
