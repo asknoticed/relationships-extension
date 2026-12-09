@@ -1,11 +1,24 @@
 import { bindSourceSession, readSourceOwner, assertSourceOwner, SourceAccountError, sourceAccountFailureMessage } from "./lib/source-owner";
 import { WEBSITE_SCAN_CAPABILITIES, type ScanNowRequest, type ScanNowResponse, type ScanNowError } from "./lib/website-scan-contract";
 import { scanXMessageHistory, type XHistoryCheckpoint } from "./lib/x-message-history";
+import {
+  HANDOFF_BLOCK_MS,
+  HANDOFF_BLOCKED_REASONS,
+  PAGE_RELAY_CAPABILITIES,
+  type GetRelayWorkRequest,
+  type GetRelayWorkResponse,
+  type HandoffBlockedRequest,
+  type RelayDoneRequest,
+  type SessionAvailableRequest,
+  type SessionAvailableResponse,
+} from "./lib/page-relay-contract";
 /**
  * The extension's brain. Stores per-source recipes + an account (from pairing
  * with a first-party noticed page), runs paced scans as the logged-in user
  * against each recipe's target site, and hands results to a noticed page that
- * POSTs them — the extension never holds a noticed credential.
+ * POSTs them — the extension never holds a noticed credential and, from 1.6.0
+ * (NT-379), never calls a noticed URL itself: its only network requests go to
+ * each recipe's target site.
  *
  * No site specifics live here: everything site-shaped comes from the recipe at
  * runtime. A scan is a sequence of PHASES (one per connection list — one for
@@ -33,7 +46,6 @@ import type { XTweetEdgeRow } from "./lib/message-extract";
 import { planPhases, assembleScanPayload, type Phase, type ScanExtras } from "./lib/scan-plan";
 import {
   DEFAULT_SOURCE,
-  RECIPE_PATH,
   parseServedRecipes,
   requiredOrigins,
   sourceOf,
@@ -49,9 +61,9 @@ const SCAN_ALARM = "scan";
 const SCAN_PERIOD_MS = 3 * 24 * 60 * 60 * 1000;
 const SCAN_CHECK_PERIOD_MINUTES = 6 * 60;
 const SYNC_PATH = "/x/sync";
-const HANDOFF_SESSION_PATH = RECIPE_PATH + "?handoff=1";
-const SESSION_TIMEOUT_MS = 5_000;
 const HANDOFF_RETRY_ALARM = "handoff-retry";
+// 1.5.x retried failure reports on this alarm. Signed-in pages relay them now;
+// an alarm an older version armed fires once more and does nothing.
 const SCAN_FAILURE_REPORT_ALARM = "scan-failure-report";
 
 const SCAN_TICK_ALARM = "scan-tick";
@@ -79,57 +91,83 @@ type ExternalMessage =
   | { type: "getCachedScan"; source?: string; accountId?: string }
   | { type: "syncConfirmed"; source?: string; accountId?: string; scanId?: string }
   | { type: "syncFailed"; source: string; accountId: string; scanId: string; reason: "temporary" | "history-incomplete" | "reconnect" | "failed" }
-  | { type: "retrySync"; source: string; accountId: string };
+  | { type: "retrySync"; source: string; accountId: string }
+  | SessionAvailableRequest
+  | GetRelayWorkRequest
+  | RelayDoneRequest
+  | HandoffBlockedRequest;
 
 type InternalMessage =
   | { type: "getStatus" }
   | { type: "scanNow"; source?: string }
-  | { type: "setTestMode"; value: boolean }
-  | { type: "getSyncHistory" };
+  | { type: "setTestMode"; value: boolean };
 
 // ── Origin allowlist ─────────────────────────────────────────────────────────
 
-/** Only first-party noticed pages may talk to the extension externally. */
-export function isNoticedOrigin(origin: string | null | undefined): boolean {
-  if (!origin) return false;
-  try {
-    const url = new URL(origin);
-    if (__DEV__ && url.origin === "http://localhost:3011") return true;
-    return url.protocol === "https:" && /(^|\.)noticed\.so$/.test(url.hostname);
-  } catch {
-    return false;
-  }
-}
-
 /**
- * noticed's web app moved to asknoticed.com (NT-340). Its pages there may
- * message the extension, but the account origin stays www.noticed.so: the
- * extension's host permission covers only noticed.so, and noticed mirrors the
- * asknoticed.com session onto it.
+ * noticed's web app moved to asknoticed.com (NT-340), and from 1.6.0 that is
+ * the account origin whichever first-party page paired (NT-379): sync and
+ * Connectors tabs open there. Pages on noticed.so may still message the
+ * extension while cached copies remain; they map to asknoticed.com too.
+ * `externally_connectable` is not a host permission, so none of this prompts.
  */
+export const ACCOUNT_ORIGIN = "https://asknoticed.com";
+const DEV_ACCOUNT_ORIGIN = "http://localhost:3011";
 const ASKNOTICED_HOSTS = new Set(["asknoticed.com", "www.asknoticed.com"]);
-const ACCOUNT_ORIGIN_FOR_ASKNOTICED = "https://www.noticed.so";
 
 /** The account origin for a message from a first-party page, or null for anyone else. */
 export function accountOriginForSender(origin: string | null | undefined): string | null {
   if (!origin) return null;
-  if (isNoticedOrigin(origin)) return origin;
   try {
     const url = new URL(origin);
-    if (url.protocol === "https:" && url.port === "" && ASKNOTICED_HOSTS.has(url.hostname)) {
-      return ACCOUNT_ORIGIN_FOR_ASKNOTICED;
-    }
+    if (__DEV__ && url.origin === DEV_ACCOUNT_ORIGIN) return DEV_ACCOUNT_ORIGIN;
+    if (url.protocol !== "https:" || url.port !== "") return null;
+    if (ASKNOTICED_HOSTS.has(url.hostname) || /(^|\.)noticed\.so$/.test(url.hostname)) return ACCOUNT_ORIGIN;
   } catch {
     return null;
   }
   return null;
 }
 
+/** Is this the origin the extension opens noticed tabs on? */
+export function isAccountOrigin(origin: string | null | undefined): origin is string {
+  return origin === ACCOUNT_ORIGIN || (__DEV__ && origin === DEV_ACCOUNT_ORIGIN);
+}
+
+/**
+ * 1.5.x stored www.noticed.so (or the noticed.so page that paired) as the
+ * account origin. Rewrite it, and the origin queued failure reports carry, to
+ * asknoticed.com once after the update. Idempotent.
+ */
+export async function migrateAccountOrigin(): Promise<void> {
+  await withAccountStateMutation(async () => {
+    const state = await getState();
+    const patch: Partial<State> = {};
+    if (state.noticedOrigin != null && !isAccountOrigin(state.noticedOrigin)) {
+      patch.noticedOrigin = accountOriginForSender(state.noticedOrigin);
+    }
+    const reports = state.failedScanReports ?? {};
+    if (Object.values(reports).some((report) => !isAccountOrigin(report.origin))) {
+      patch.failedScanReports = Object.fromEntries(
+        Object.entries(reports).flatMap(([source, report]) => {
+          const origin = isAccountOrigin(report.origin) ? report.origin : accountOriginForSender(report.origin);
+          return origin ? [[source, { ...report, origin }]] : [];
+        }),
+      );
+    }
+    if (Object.keys(patch).length > 0) await setState(patch);
+  });
+}
+
 // ── Toolbar button ───────────────────────────────────────────────────────────
 
 /** Where people manage the extension's accounts: noticed's Connectors page. */
 export const CONNECT_PATH = "/connectors";
-const DEFAULT_NOTICED_ORIGIN = "https://www.noticed.so";
+/**
+ * Connectors polls the extension's status every few seconds (once a minute in
+ * a background tab), so a tab that asked recently is still on Connectors.
+ */
+const CONNECTORS_TAB_FRESH_MS = 2 * 60 * 1000;
 /**
  * The networks the extension reads. LinkedIn and X are granted at install
  * (users can still withhold either); the toolbar click asks again for any
@@ -139,24 +177,27 @@ const SOURCE_ORIGINS = ["*://*.linkedin.com/*", "*://*.x.com/*", "*://*.twitter.
 
 /**
  * The toolbar button replaces the popup: it restores any site access the user
- * withheld (the click is the user gesture Chrome requires), then focuses an
- * open connection page or opens one on the noticed origin it was paired from.
+ * withheld (the click is the user gesture Chrome requires), then focuses the
+ * Connectors tab or opens one on asknoticed.com. Without a host permission for
+ * asknoticed.com Chrome hides that tab's URL, so the tab is tracked by id.
  */
 export async function openConnectionPage(): Promise<void> {
   // Request first, before any other await, while the click still counts as a
   // gesture; it resolves without a prompt when access is already granted.
   const access = chrome.permissions.request({ origins: SOURCE_ORIGINS }).catch(() => false);
-  const { noticedOrigin } = await getState();
-  const origin = isNoticedOrigin(noticedOrigin) ? (noticedOrigin as string) : DEFAULT_NOTICED_ORIGIN;
-  const url = origin + CONNECT_PATH;
+  const { noticedOrigin, connectorsTab } = await getState();
+  const origin = isAccountOrigin(noticedOrigin) ? noticedOrigin : ACCOUNT_ORIGIN;
   await access;
-  const [open] = await chrome.tabs.query({ url: `${url}*` }).catch(() => []);
-  if (open?.id !== undefined) {
-    await chrome.tabs.update(open.id, { active: true });
-    if (open.windowId !== undefined) await chrome.windows.update(open.windowId, { focused: true });
-    return;
+  if (connectorsTab && Date.now() - connectorsTab.seenAt < CONNECTORS_TAB_FRESH_MS) {
+    const open = await chrome.tabs.get(connectorsTab.id).catch(() => null);
+    if (open?.id !== undefined) {
+      await chrome.tabs.update(open.id, { active: true });
+      if (open.windowId !== undefined) await chrome.windows.update(open.windowId, { focused: true });
+      return;
+    }
   }
-  await chrome.tabs.create({ url });
+  const tab = await chrome.tabs.create({ url: origin + CONNECT_PATH });
+  if (tab?.id != null) await setState({ connectorsTab: { id: tab.id, seenAt: Date.now() } });
 }
 
 function senderOrigin(sender: { origin?: string; url?: string }): string | null {
@@ -220,39 +261,6 @@ function rebindPendingIngestPaths(
       ];
     }),
   );
-}
-
-/**
- * Pull the CURRENT recipes from noticed, so a scan never runs on a recipe from
- * the previous sync. The caller stores them with the scan checkpoint under the
- * account mutation lock. Recipes are served live precisely so endpoint
- * drift (LinkedIn rotates its GraphQL `queryId`s) can be fixed without shipping
- * an extension; before this, recipes only ever arrived on the `pair` message —
- * and noticed's handoff order is scan → POST → re-pair → syncConfirmed, so every
- * scan ran on the PREVIOUS recipe and a server-side fix landed one scan late.
- *
- * `https://*.noticed.so/*` is a REQUIRED host permission (manifest.json), so the
- * service worker can call this with the user's session cookies — no new
- * permission, no re-consent, no store re-review.
- *
- * BEST-EFFORT BY CONTRACT: any failure (offline, expired session, 401, non-2xx,
- * HTML login page, malformed body) returns null and the caller keeps its cached
- * recipe. A user who is signed out of noticed still scans exactly as before —
- * refreshing the recipe must never be able to break scanning.
- */
-async function refreshRecipesFromServer(
-  noticedOrigin: string | null | undefined,
-): Promise<ServedRecipes | null> {
-  if (!noticedOrigin) return null;
-  try {
-    const res = await fetch(noticedOrigin + RECIPE_PATH, { credentials: "include" });
-    if (!res.ok) return null;
-    // Validated + ATOMIC: a garbage/partial body yields null rather than
-    // clobbering a known-good cached recipe.
-    return servedRecipes(await res.json());
-  } catch {
-    return null;
-  }
 }
 
 type ServedRecipes = { recipe: ScanRecipe | null; recipes: Record<string, ScanRecipe> };
@@ -334,14 +342,6 @@ export type RunScanDeps = {
   sleep?: (ms: number) => Promise<void>;
   jitter?: () => number;
   nowMs?: () => number;
-  /**
-   * Refresh the recipes from noticed at this scan's start (default true). Set
-   * false ONLY when the caller already holds a server-fresh recipe — the `pair`
-   * path (the recipes literally just arrived in the pair message), and the 2nd+
-   * source of one multi-source scan (the first source's refresh already stored
-   * EVERY source's recipe). Both would otherwise be a pointless double-fetch.
-   */
-  refreshRecipes?: boolean;
 };
 
 export type RunScanResult = { ok: boolean; needs?: string; count?: number; note?: string };
@@ -510,7 +510,6 @@ function clearedScanState(extra?: { needs?: "network-signin" }): Partial<State> 
     scanPhaseResults: null,
     scanSelfId: null, scanOwnerAccount: null, scanSourceSessionHash: null,
     scanStartedAt: null,
-    scanNeedsRecipeRefresh: false,
     scanRetryCount: 0,
     scanRetryAt: null,
     ...(extra?.needs !== undefined ? { needs: extra.needs } : {}),
@@ -523,57 +522,22 @@ function failedScanReport(state: Partial<State>, source: string, reason: ScanFai
   const startedAt = state.scanStartedAt;
   const canonical = source === "x" ? "x_extension" : source;
   if (state.testMode || !accountId || !/^[a-f0-9-]{36}$/i.test(accountId)
-    || !origin || !isNoticedOrigin(origin) || !startedAt
-    || (canonical !== "x_extension" && canonical !== "linkedin_extension")) return {};
+    || !isAccountOrigin(origin) || !startedAt
+    || (canonical !== "x_extension" && canonical !== "linkedin_extension")) return { needsRecipe: true };
   const report: FailedScanReport = {
     id: crypto.randomUUID(), accountId, origin, source: canonical,
     startedAt, failedAt: Math.max(startedAt, Date.now()), reason,
   };
-  return { failedScanReports: { ...state.failedScanReports, [canonical]: report } };
+  // A signed-in noticed page posts the report (getRelayWork) and re-pairs, so
+  // a recipe that caused the failure is replaced before the next attempt.
+  return { failedScanReports: { ...state.failedScanReports, [canonical]: report }, needsRecipe: true };
 }
 
-let flushingScanFailures = false;
-async function flushScanFailures(): Promise<void> {
-  if (flushingScanFailures) return;
-  flushingScanFailures = true;
-  let retry = false;
-  try {
-    const state = await getState();
-    const reports = Object.values(state.failedScanReports ?? {});
-    for (const report of reports) {
-      const { origin, ...body } = report;
-      if (!isNoticedOrigin(origin) || stableAccountId(state.account) !== body.accountId) continue;
-      try {
-        const response = await fetch(origin + "/api/connectors/scan-failure", {
-          method: "POST",
-          credentials: "include",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(body),
-          signal: AbortSignal.timeout(15_000),
-        });
-        // Signed-out or switched browsers retry on startup or the regular scan alarm.
-        if ([401, 403, 404].includes(response.status)) continue;
-        if (response.status !== 204 && response.status !== 400) {
-          retry = true;
-          continue;
-        }
-        await withAccountStateMutation(async () => {
-          const latest = (await getState()).failedScanReports ?? {};
-          if (latest[report.source]?.id !== report.id) return;
-          delete latest[report.source];
-          await setState({ failedScanReports: latest });
-        });
-      } catch {
-        retry = true;
-      }
-    }
-    const seen = new Set(reports.map((report) => report.id));
-    const latest = await getState();
-    retry ||= Object.values(latest.failedScanReports ?? {}).some((report) => !seen.has(report.id));
-  } finally {
-    flushingScanFailures = false;
-    if (retry) chrome.alarms.create(SCAN_FAILURE_REPORT_ALARM, { delayInMinutes: 1 });
-  }
+/** Failure reports for the paired account, without the origin a page doesn't need. */
+function relayFailureReports(state: Partial<State>, accountId: string): GetRelayWorkResponse["failureReports"] {
+  return Object.values(state.failedScanReports ?? {})
+    .filter((report) => report.accountId === accountId)
+    .map(({ origin: _origin, ...report }) => report);
 }
 
 async function clearCurrentScan(
@@ -589,7 +553,6 @@ async function clearCurrentScan(
     : {};
   const reason: ScanFailureReason = extra?.needs === "network-signin" ? "network_signin" : "scan_timeout";
   await updateCurrentScan(source, accountId, { ...clearedScanState(extra), ...failure, ...failedScanReport(state, source, reason) });
-  void flushScanFailures().catch(() => undefined);
 }
 
 class HistoryFetchError extends Error {
@@ -961,8 +924,18 @@ export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResul
     let state = await getState();
     const { noticedOrigin, testMode, scanInProgress, scanSource } = state;
     if (!scanInProgress || !scanSource) return { ok: true, note: "not-in-progress" };
-    let recipe = recipesOf(state)[scanSource];
-    if (!recipe) return { ok: false };
+    // Scans use the last paired recipe. Every noticed page that talks to the
+    // extension pairs (Connectors, Setup, and /x/sync before each upload), so
+    // it is at most one sync old; a failure asks the next page to re-pair.
+    const recipe = recipesOf(state)[scanSource];
+    if (!recipe) {
+      // A pair withheld this network (disconnected on Connectors) while it was
+      // scanning: drop the scan without a failure instead of leaving it running.
+      const scanAccountId = normalizeAccountKey(state.scanAccountId) ?? accountKey(state.account);
+      await updateCurrentScan(scanSource, scanAccountId, clearedScanState());
+      clearScanTick();
+      return { ok: false, note: "source-withdrawn" };
+    }
     const scanAccountId = normalizeAccountKey(state.scanAccountId) ?? accountKey(state.account);
     activeScan = { source: scanSource, accountId: scanAccountId, recipe };
     const assertCurrent = () => assertCurrentScan(scanSource, scanAccountId);
@@ -976,63 +949,13 @@ export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResul
       return { ok: false, note: "stale" };
     }
 
-    let headers = await buildCsrfHeaders(recipe);
+    const headers = await buildCsrfHeaders(recipe);
     if (!headers) {
       await clearCurrentScan(scanSource, scanAccountId, { needs: "network-signin" });
       clearScanTick();
       return { ok: false, needs: "network-signin" };
     }
     await assertCurrent();
-
-    // ── Recipe refresh: ONCE, at the START of a scan ──────────────────────────
-    // Gated on the persisted `scanNeedsRecipeRefresh` flag, which the scan
-    // STARTERS set and which we clear here, BEFORE the first page is fetched. So:
-    //
-    //   • a genuine start refreshes exactly once and then scans on the FRESH
-    //     recipe (a rotated queryId applies to THIS scan, not the next one);
-    //   • a RESUMED scan (keepalive tick / MV3 restart / re-entrant continueScan)
-    //     sees the flag already false → no re-fetch, and the recipe it started
-    //     with cannot be swapped under its phase index + cursor;
-    //   • explicit retries refresh before fetching resumed pages. If the server
-    //     changed the recipe, discard the old phase plan and checkpoint first.
-    //
-    // It sits AFTER the CSRF gate on purpose: no network session means no scan,
-    // and a scan that cannot run must not make a request to noticed either.
-    if (state.scanNeedsRecipeRefresh) {
-      const refreshed = await refreshRecipesFromServer(noticedOrigin);
-      const fresh = refreshed ? recipeForSource(refreshed.recipes, scanSource) : undefined;
-      // noticed stopped serving this network (disconnected on Connectors):
-      // drop the scan without a failure and keep only what it still serves.
-      if (refreshed && !fresh) {
-        await updateCurrentScan(scanSource, scanAccountId, {
-          ...clearedScanState(),
-          recipe: refreshed.recipe,
-          recipes: refreshed.recipes,
-          scanNeedsRecipeRefresh: false,
-        });
-        clearScanTick();
-        return { ok: false, note: "source-withdrawn" };
-      }
-      const patch: Partial<State> = {
-        ...(refreshed
-          ? { recipe: refreshed.recipe, recipes: refreshed.recipes }
-          : {}),
-        ...(fresh && JSON.stringify(fresh) !== JSON.stringify(recipe)
-          ? { scanPhaseIndex: 0, scanCursor: null, scanItems: [],
-              scanPhaseResults: { connLists: [], messages: [] }, scanSelfId: null, scanOwnerAccount: null, scanSourceSessionHash: null }
-          : {}),
-        scanNeedsRecipeRefresh: false,
-      };
-      await updateCurrentScan(scanSource, scanAccountId, patch);
-      state = { ...state, ...patch };
-      if (fresh) {
-        recipe = fresh;
-        // The fresh recipe may carry a different csrfRule — rebuild, but keep the
-        // headers we already have if it somehow yields none (never fail a scan).
-        headers = (await buildCsrfHeaders(recipe)) ?? headers;
-      }
-      // refreshed == null → keep the cached recipe + headers and scan as before.
-    }
 
     let ownerAccount: { memberId: string; username: string } | undefined;
     const boundSession = await bindSourceSession(recipe, state, unguardedFetch, {
@@ -1134,7 +1057,6 @@ export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResul
               ...failedScanReport(current, scanSource, "history_failed"),
             });
             clearScanTick();
-            void flushScanFailures().catch(() => undefined);
             return { ok: false, note: "history-failed" };
           }
         } else {
@@ -1280,6 +1202,12 @@ export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResul
     );
   } catch (error) {
     if (error instanceof ScanSupersededError) return { ok: false, note: "superseded" };
+    if (!(error instanceof SourceAccountError)) {
+      // A target that refuses a page (4xx) or answers in a shape the recipe
+      // can't map points at a stale recipe. The scan tick retries; meanwhile
+      // the next signed-in noticed page re-pairs with a fresh one.
+      await setState({ needsRecipe: true }).catch(() => undefined);
+    }
     if (error instanceof SourceAccountError && activeScan) {
       const current = await getState();
       const message = sourceAccountFailureMessage(error);
@@ -1294,7 +1222,6 @@ export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResul
         throw failure;
       }
       clearScanTick();
-      void flushScanFailures().catch(() => undefined);
       return { ok: false, note: "source-account-failed" };
     }
     throw error;
@@ -1348,7 +1275,6 @@ async function finalizeScan(
       scanPhaseResults: null,
       scanSelfId: null, scanOwnerAccount: null, scanSourceSessionHash: null,
       scanStartedAt: null,
-      scanNeedsRecipeRefresh: false,
     } as const;
 
     // A broker already at the sync URL may have failed an earlier upload.
@@ -1364,12 +1290,9 @@ async function finalizeScan(
       lastScanStartedAt: startedAt,
       ...cleared,
     });
-    if (noticedOrigin && oldTabId != null) {
-      const existing = await chrome.tabs.get(oldTabId).catch(() => null);
-      if ((existing?.pendingUrl ?? existing?.url) === syncHandoffUrl(noticedOrigin, source)) {
-        await chrome.tabs.remove(oldTabId).catch(() => undefined);
-      }
-    }
+    // The extension opened this tab for the payload just replaced. Chrome hides
+    // its URL (no host permission for noticed), so it is closed by id.
+    if (noticedOrigin && oldTabId != null) await chrome.tabs.remove(oldTabId).catch(() => undefined);
     return noticedOrigin ? { ok: true, count } : { ok: true, count, note: "no-handoff-origin" };
   });
   if (result.ok && noticedOrigin) await reconcilePendingHandoffs(noticedOrigin);
@@ -1409,8 +1332,6 @@ export async function runScan(source?: string, deps: RunScanDeps = {}): Promise<
       scanPhaseResults: { connLists: [], messages: [] },
       scanSelfId: null, scanOwnerAccount: null, scanSourceSessionHash: null,
       scanStartedAt: now(),
-      // A genuine fresh start → owe a recipe refresh (continueScan performs it).
-      scanNeedsRecipeRefresh: deps.refreshRecipes !== false,
       needs: null,
       ...retrySourceState(current, src),
     });
@@ -1453,7 +1374,6 @@ function scanCooldownFor(
 
 async function initializeScanPlan(
   sources: string[],
-  refreshRecipes: boolean,
   options: {
     accountId?: string;
     queueIfBusy?: boolean;
@@ -1500,7 +1420,7 @@ async function initializeScanPlan(
       scanSelfId: null, scanOwnerAccount: null, scanSourceSessionHash: null,
       scanStartedAt: Date.now(),
       lastScanAttemptBySource: { ...state.lastScanAttemptBySource, [first]: Date.now() },
-      scanNeedsRecipeRefresh: refreshRecipes, needs: null, ...retrySourceState(state, first),
+      needs: null, ...retrySourceState(state, first),
     });
     armScanTick();
     return { ok: true, status: "started" } as const;
@@ -1540,7 +1460,6 @@ async function drainScanQueue(): Promise<void> {
         scanPhaseResults: { connLists: [], messages: [] },
         scanSelfId: null, scanOwnerAccount: null, scanSourceSessionHash: null,
         scanStartedAt: Date.now(),
-        scanNeedsRecipeRefresh: state.syncRecovery?.[candidate]?.status === "retrying",
         needs: null,
         ...retrySourceState(state, candidate),
       });
@@ -1573,12 +1492,6 @@ async function continueScanPlan(): Promise<void> {
  * finalizes → opens another /x/sync tab → re-pairs → scans …, an unbounded loop
  * that continuously hammers LinkedIn/X (account-ban risk). A user gesture
  * uses the shorter shared daily minimum instead.
- *
- * `refreshRecipes` is false ONLY for the pair path, whose recipes arrived in the
- * pair message microseconds ago — re-fetching them would be a pure double-fetch.
- * The scheduled check passes true so every automatic scan uses fresh recipes.
- * Either way only the FIRST source refreshes — one response carries every
- * source's recipe.
  */
 /** Whether a network is due for its automatic sync. Each network keeps its own
  * three-day cadence from its last confirmed sync for this account, so one
@@ -1604,7 +1517,7 @@ function nextScanDueAt(state: Partial<State>, source: string): number | null {
   return due.length ? Math.max(...due) : null;
 }
 
-async function autoScanGrantedSources(opts: { refreshRecipes: boolean }): Promise<void> {
+async function autoScanGrantedSources(): Promise<void> {
   const state = await getState();
   if (state.scanInProgress || (state.scanQueue?.length ?? 0) > 0) return;
   const targets: string[] = [];
@@ -1628,7 +1541,7 @@ async function autoScanGrantedSources(opts: { refreshRecipes: boolean }): Promis
     targets.push(src);
   }
   if (targets.length === 0) return;
-  const admission = await initializeScanPlan(targets, opts.refreshRecipes, { queueIfBusy: true });
+  const admission = await initializeScanPlan(targets, { queueIfBusy: true });
   if (admission.ok && admission.status === "started") await continueScanPlan();
 }
 
@@ -1767,32 +1680,24 @@ function syncHandoffUrl(origin: string, source: string): string {
   return `${origin}${SYNC_PATH}?ext_id=${chrome.runtime.id}&source=${encodeURIComponent(source)}`;
 }
 
-/** Confirm a live session before any tab can navigate to the protected broker. */
-async function hasNoticedSession(origin: string, paired: State["account"] | undefined): Promise<boolean> {
-  try {
-    const response = await fetch(origin + HANDOFF_SESSION_PATH, {
-      credentials: "include",
-      redirect: "error",
-      signal: AbortSignal.timeout(SESSION_TIMEOUT_MS),
-    });
-    if (!response.ok) return false;
-    // The broker already requires this endpoint. It returns account metadata
-    // without returning the session credential to the extension.
-    const pairing = await response.json() as { account?: Account } | null;
-    return stableAccountId(pairing?.account) !== null && accountsMatch(paired, pairing?.account);
-  } catch {
-    // An unavailable session check is retried on the next alarm or sign-in.
-    return false;
-  }
+/** A blocked handoff waits for a session signal, but never for more than a day. */
+function handoffBlocked(state: Partial<State>, now = Date.now()): boolean {
+  return state.handoffBlockedAt != null && now - state.handoffBlockedAt < HANDOFF_BLOCK_MS;
 }
 
+/**
+ * Open a hidden sync tab for each pending scan that has none. The extension
+ * no longer checks the noticed session itself: the /x/sync page handles a
+ * missing session (it tries the domain handoff once, then reports
+ * handoffBlocked), and after a blocked handoff no tab opens until a signed-in
+ * page or a pair says a session exists, or a day passes.
+ */
 async function reconcilePendingHandoffs(origin: string): Promise<void> {
-  if (!isNoticedOrigin(origin)) return;
+  if (!isAccountOrigin(origin)) return;
   await withAccountStateMutation(async () => {
     const state = await getState();
-    if (state.noticedOrigin !== origin) return;
+    if (state.noticedOrigin !== origin || handoffBlocked(state)) return;
     const tabIds = { ...(state.syncTabIds ?? {}) };
-    let signedIn: boolean | undefined;
     for (const pending of Object.values(state.pendingScans ?? {})) {
       const recovery = state.syncRecovery?.[pending.source];
       if (recovery?.status === "needs_attention") continue;
@@ -1801,20 +1706,14 @@ async function reconcilePendingHandoffs(origin: string): Promise<void> {
         continue;
       }
       if (!accountOwnsKey(state.account, pending.accountKey ?? null)) continue;
-      const handoffUrl = syncHandoffUrl(origin, pending.source);
+      // Chrome hides the URL of a tab on asknoticed.com (no host permission),
+      // so a tab the extension opened for this upload counts while it exists.
       const existingTabId = tabIds[pending.source];
-      if (existingTabId != null) {
-        const existing = await chrome.tabs.get(existingTabId).catch(() => null);
-        if ((existing?.pendingUrl ?? existing?.url) === handoffUrl) continue;
-      }
+      if (existingTabId != null && await chrome.tabs.get(existingTabId).catch(() => null)) continue;
 
-      // Redirects (including /signin) cannot finish the cached upload. Keep
-      // the payload and its ID until there is a real session to try again.
-      signedIn ??= await hasNoticedSession(origin, state.account);
-      if (!signedIn) continue;
       pending.id = crypto.randomUUID();
       await setState({ pendingScans: { ...state.pendingScans, [pending.source]: pending } });
-      const tab = await chrome.tabs.create({ url: handoffUrl, active: false }).catch(() => null);
+      const tab = await chrome.tabs.create({ url: syncHandoffUrl(origin, pending.source), active: false }).catch(() => null);
       if (tab?.id != null) {
         tabIds[pending.source] = tab.id;
         await setState({ syncTabIds: tabIds, syncTabId: tab.id });
@@ -1895,10 +1794,11 @@ async function handleExternal(
   message: ExternalMessage,
   origin: string,
   sendResponse: (response?: unknown) => void,
+  tabId?: number,
 ): Promise<void> {
   switch (message.type) {
     case "ping":
-      sendResponse({ ok: true, syncRecovery: 1, xHistory: 1, ...WEBSITE_SCAN_CAPABILITIES });
+      sendResponse({ ok: true, syncRecovery: 1, xHistory: 1, ...WEBSITE_SCAN_CAPABILITIES, ...PAGE_RELAY_CAPABILITIES });
       return;
     case "scanNow": {
       try {
@@ -1913,7 +1813,7 @@ async function handleExternal(
         const recipe = recipeForSource(recipesOf(state), message.source);
         if (!recipe) { sendResponse({ok:false,error:"not_connected"}); return; }
         const scanSource = sourceOf(recipe);
-        const result = await initializeScanPlan([scanSource], true, {
+        const result = await initializeScanPlan([scanSource], {
           accountId: message.accountId,
           dailyLimited: WEBSITE_DAILY_LIMITED_SOURCES,
           // Signed out stops here, before any attempt is recorded, so the page
@@ -1964,6 +1864,10 @@ async function handleExternal(
           recipes,
           account: message.account,
           noticedOrigin: origin,
+          // A page with a session just paired: a blocked upload may try again,
+          // and the recipe it brought is fresh.
+          handoffBlockedAt: null,
+          needsRecipe: false,
           pendingScans: accountChanged
             ? {}
             : rebindPendingIngestPaths(prior.pendingScans, recipes, nextAccountKey),
@@ -1993,7 +1897,6 @@ async function handleExternal(
                 scanPhaseResults: null,
                 scanSelfId: null, scanOwnerAccount: null, scanSourceSessionHash: null,
                 scanStartedAt: null,
-                scanNeedsRecipeRefresh: false,
                 syncTabId: null,
                 syncTabIds: {},
               }
@@ -2017,18 +1920,104 @@ async function handleExternal(
       // Users who withheld host access are scanned once they grant it from the
       // toolbar button, via permissions.onAdded. Fire-and-forget so the connect
       // page's ack isn't blocked on the scan.
-      //
-      // refreshRecipes:false — the recipes we just stored ARE the server's current
-      // ones (the connect page GET them from RECIPE_PATH immediately before it
-      // pairs), so a pair-triggered scan must not re-fetch them. The schedule
-      // above still guards the /x/sync re-pair → scan loop.
-      void autoScanGrantedSources({ refreshRecipes: false });
+      void autoScanGrantedSources();
       void openPendingHandoffs(origin);
       return;
     }
     case "getOnboardingStatus": {
-      void flushScanFailures().catch(() => undefined);
+      // Connectors (and Setup) poll this, so the asking tab is the one the
+      // toolbar button should focus.
+      if (tabId != null) await setState({ connectorsTab: { id: tabId, seenAt: Date.now() } });
       sendResponse(await buildStatus());
+      return;
+    }
+    case "sessionAvailable": {
+      // A signed-in noticed page for the paired account: an upload blocked on
+      // sign-in can try again now.
+      const state = await getState();
+      const accountId = stableAccountId(state.account);
+      if (!accountId || typeof message.accountId !== "string" || message.accountId.trim() !== accountId) {
+        sendResponse({ ok: false, error: "account_mismatch" } satisfies SessionAvailableResponse);
+        return;
+      }
+      if (state.handoffBlockedAt != null) {
+        await withAccountStateMutation(() => setState({ handoffBlockedAt: null }));
+      }
+      sendResponse({
+        ok: true,
+        pendingFailureReports: relayFailureReports(state, accountId).length,
+        pendingScans: Object.values(state.pendingScans ?? {})
+          .filter((pending) => accountOwnsKey(state.account, pending.accountKey ?? null))
+          .map((pending) => pending.source),
+        needsRecipe: state.needsRecipe === true,
+      } satisfies SessionAvailableResponse);
+      if (state.noticedOrigin) void openPendingHandoffs(state.noticedOrigin);
+      return;
+    }
+    case "getRelayWork": {
+      // Same account check as getCachedScan, failing closed.
+      const state = await getState();
+      const accountId = stableAccountId(state.account);
+      const matches = accountId != null && typeof message.accountId === "string" && message.accountId.trim() === accountId;
+      sendResponse({
+        failureReports: matches ? relayFailureReports(state, accountId) : [],
+        needsRecipe: matches && state.needsRecipe === true,
+      } satisfies GetRelayWorkResponse);
+      return;
+    }
+    case "relayDone": {
+      // Delete what noticed accepted. Reports the page could not deliver stay
+      // queued for the next signed-in page, as 1.5.x kept them for a retry.
+      const delivered = new Set(Array.isArray(message.failureReportIds) ? message.failureReportIds : []);
+      const ok = await withAccountStateMutation(async () => {
+        const state = await getState();
+        const accountId = stableAccountId(state.account);
+        if (!accountId || message.accountId !== accountId) return false;
+        const reports = { ...state.failedScanReports };
+        let changed = false;
+        for (const [source, report] of Object.entries(reports)) {
+          if (report.accountId === accountId && delivered.has(report.id)) {
+            delete reports[source];
+            changed = true;
+          }
+        }
+        if (changed) await setState({ failedScanReports: reports });
+        return true;
+      });
+      sendResponse({ ok });
+      return;
+    }
+    case "handoffBlocked": {
+      // The hidden sync tab could not upload (signed out everywhere, or a
+      // different account). Close it and wait for a session signal rather than
+      // reopening hidden tabs in a loop.
+      if (!HANDOFF_BLOCKED_REASONS.includes(message.reason)) {
+        sendResponse({ ok: false });
+        return;
+      }
+      const closing = await withAccountStateMutation(async () => {
+        const state = await getState();
+        const source = typeof message.source === "string" ? message.source : "";
+        const tabIds = { ...(state.syncTabIds ?? {}) };
+        const tabs = new Set<number>();
+        for (const alias of source ? sourceAliases(source) : []) {
+          if (tabIds[alias] != null) tabs.add(tabIds[alias]!);
+          delete tabIds[alias];
+        }
+        if (tabId != null && (Object.values(state.syncTabIds ?? {}).includes(tabId) || state.syncTabId === tabId)) {
+          tabs.add(tabId);
+          for (const [key, id] of Object.entries(tabIds)) if (id === tabId) delete tabIds[key];
+        }
+        await setState({
+          handoffBlockedAt: Date.now(),
+          needs: "noticed-signin",
+          syncTabIds: tabIds,
+          ...(state.syncTabId != null && tabs.has(state.syncTabId) ? { syncTabId: null } : {}),
+        });
+        return tabs;
+      });
+      for (const id of closing) await chrome.tabs.remove(id).catch(() => undefined);
+      sendResponse({ ok: true });
       return;
     }
     case "getCachedScan": {
@@ -2161,17 +2150,13 @@ async function handleInternal(
         for (const source of list) delete syncRecovery[source];
         await setState({ syncRecovery });
       });
-      const admission = await initializeScanPlan(list, true, { queueIfBusy: true });
+      const admission = await initializeScanPlan(list, { queueIfBusy: true });
       const started = admission.ok && admission.status === "started";
       sendResponse(admission);
 
       // Drive the scan(s) WITHOUT blocking the ack. continueScan picks up the state
       // set above (and self-clears + sets needs:network-signin on a missing session);
       // any remaining sources scan sequentially after it.
-      //
-      // The remaining sources pass refreshRecipes:false — the first source's
-      // refresh already stored EVERY source's recipe (one response carries them
-      // all), so re-fetching per source would be a pure double-fetch.
       if (started) void continueScanPlan();
       return;
     }
@@ -2180,64 +2165,7 @@ async function handleInternal(
       sendResponse({ ok: true });
       return;
     }
-    case "getSyncHistory": {
-      const { noticedOrigin, recipe, recipes } = await getState();
-      if (!noticedOrigin) {
-        sendResponse({ runs: [] });
-        return;
-      }
-      try {
-        const res = await fetch(noticedOrigin + "/api/sync/runs", { credentials: "include" });
-        if (res.status === 401) {
-          sendResponse({ needs: "noticed-signin" });
-          return;
-        }
-        if (!res.ok) {
-          sendResponse({ runs: [], error: true });
-          return;
-        }
-        const data = (await res.json()) as {
-          runs?: Array<{ source?: string; itemCount?: number | null; startedAt?: string; finishedAt?: string }>;
-        };
-        // Hidden sources are recipe-driven config, never a hardcoded platform
-        // string. Union the excludeSources of every paired recipe.
-        const exclude = new Set<string>(recipe?.excludeSources ?? []);
-        for (const r of Object.values(recipes ?? {})) (r.excludeSources ?? []).forEach((s) => exclude.add(s));
-        const all = data.runs ?? [];
-        const runs = all.filter((r) => !exclude.has(r.source ?? ""));
-        await reconcileFromRuns(runs);
-        sendResponse({ runs });
-      } catch {
-        sendResponse({ runs: [], error: true });
-      }
-      return;
-    }
   }
-}
-
-/** Reconcile local sync state from the server's recorded runs (E5). */
-async function reconcileFromRuns(
-  runs: Array<{ itemCount?: number | null; startedAt?: string; finishedAt?: string }>,
-): Promise<void> {
-  let newest: { at: number; count: number } | null = null;
-  for (const r of runs) {
-    const stamp = r.finishedAt ?? r.startedAt;
-    if (!stamp) continue;
-    const at = new Date(stamp).getTime();
-    if (Number.isNaN(at)) continue;
-    if (!newest || at > newest.at) {
-      newest = { at, count: typeof r.itemCount === "number" ? r.itemCount : 0 };
-    }
-  }
-  if (!newest) return;
-  const { lastScanAt, needs } = await getState();
-  const patch: Record<string, unknown> = {};
-  if (lastScanAt == null || newest.at > lastScanAt) {
-    patch.lastScanAt = newest.at;
-    patch.lastScanCount = newest.count;
-  }
-  if (needs === "noticed-signin") patch.needs = null;
-  if (Object.keys(patch).length > 0) await setState(patch);
 }
 
 // ── Registration ──────────────────────────────────────────────────────────────
@@ -2275,7 +2203,8 @@ export function registerListeners(): void {
   chrome.runtime.onMessageExternal.addListener((message, sender, sendResponse) => {
     const origin = accountOriginForSender(senderOrigin(sender));
     if (!origin) return;
-    void handleExternal(message as ExternalMessage, origin, sendResponse);
+    const tabId = (sender as { tab?: { id?: number } }).tab?.id;
+    void handleExternal(message as ExternalMessage, origin, sendResponse, typeof tabId === "number" ? tabId : undefined);
     return true;
   });
 
@@ -2309,9 +2238,6 @@ export function registerListeners(): void {
       })();
       return;
     }
-    if (alarm.name === SCAN_FAILURE_REPORT_ALARM || alarm.name === SCAN_ALARM) {
-      void flushScanFailures().catch(() => undefined);
-    }
     if (alarm.name === SCAN_FAILURE_REPORT_ALARM) return;
     if (alarm.name === HANDOFF_RETRY_ALARM || alarm.name === SCAN_ALARM) {
       void getState().then(async ({ noticedOrigin }) => {
@@ -2319,8 +2245,7 @@ export function registerListeners(): void {
       });
     }
     if (alarm.name !== SCAN_ALARM) return;
-    // Refresh live-served recipes before every scheduled automatic scan.
-    void autoScanGrantedSources({ refreshRecipes: true });
+    void autoScanGrantedSources();
   });
 
   // Signing in to a network after pairing starts its sync, as the connection
@@ -2335,15 +2260,17 @@ export function registerListeners(): void {
       const state = await getState();
       if (!state.account) return;
       const domain = cookie.domain.replace(/^\./, "");
-      const origin = state.noticedOrigin;
-      if (origin && isNoticedOrigin(origin)
-        && /^(?:__Secure-)?authjs\.session-token(?:\.\d+)?$/.test(cookie.name)) {
-        const host = new URL(origin).hostname;
-        if (host === domain || host.endsWith(`.${domain}`)) {
-          // The current pass may have queried the session before this cookie
-          // was set. Recheck afterward; simultaneous cookie events share it.
+      if (/^(?:__Secure-)?authjs\.session-token(?:\.\d+)?$/.test(cookie.name)) {
+        // Chrome reports noticed.so session cookies only (the host the manifest
+        // still lists), never asknoticed.com's: signed-in pages announce those
+        // with sessionAvailable. A noticed.so session is enough, because the
+        // asknoticed.com sync page carries it over with the domain handoff.
+        if (/(^|\.)noticed\.so$/.test(domain) && isAccountOrigin(state.noticedOrigin)) {
+          if (state.handoffBlockedAt != null) {
+            await withAccountStateMutation(() => setState({ handoffBlockedAt: null }));
+          }
           await handoffReconcile;
-          await openPendingHandoffs(origin);
+          await openPendingHandoffs(state.noticedOrigin);
         }
         return;
       }
@@ -2364,11 +2291,11 @@ export function registerListeners(): void {
           && !aliases.some((alias) => state.scanFailures?.[alias] || state.syncRecovery?.[alias] || state.pendingScans?.[alias]);
       });
       if (firstSync.length === 0) {
-        await autoScanGrantedSources({ refreshRecipes: true });
+        await autoScanGrantedSources();
         return;
       }
       if (!(await grantedSources(recipesOf(state))).some((source) => firstSync.includes(source))) return;
-      const admission = await initializeScanPlan(firstSync, true, { queueIfBusy: true });
+      const admission = await initializeScanPlan(firstSync, { queueIfBusy: true });
       if (admission.ok && admission.status === "started") await continueScanPlan();
     })();
   });
@@ -2389,9 +2316,8 @@ export function registerListeners(): void {
       const targets = Object.entries(recipes)
         .filter(([source, r]) => granted.includes(source) && requiredOrigins(r).some((origin) => added.some((o) => grantCovers(o, origin))))
         .map(([src]) => src);
-      // Grant is a user gesture that starts a real scan → refresh only the first
-      // source; the persisted queue survives worker teardown between sources.
-      const admission = await initializeScanPlan(targets, true, { queueIfBusy: true });
+      // The persisted queue survives worker teardown between sources.
+      const admission = await initializeScanPlan(targets, { queueIfBusy: true });
       if (admission.ok && admission.status === "started") await continueScanPlan();
     })();
   });
@@ -2404,7 +2330,6 @@ export function registerListeners(): void {
       scanAccountId,
       account,
       scanQueue,
-      noticedOrigin,
     } = await getState();
     if (!scanInProgress) {
       if ((scanQueue?.length ?? 0) > 0) await drainScanQueue();
@@ -2422,8 +2347,10 @@ export function registerListeners(): void {
     } else {
       armScanTick();
     }
+    // An update from 1.5.x stored noticed.so; sync tabs open on asknoticed.com.
+    await migrateAccountOrigin();
+    const { noticedOrigin } = await getState();
     if (noticedOrigin) await openPendingHandoffs(noticedOrigin);
-    void flushScanFailures().catch(() => undefined);
   })();
 }
 

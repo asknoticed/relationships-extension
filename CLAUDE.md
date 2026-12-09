@@ -34,11 +34,21 @@ button asks again for any access the user withheld.)
 
 **`src/service-worker.ts` is the brain.** It registers listeners (idempotently — re-binds when the test
 harness swaps the global `chrome`):
-- `onMessageExternal` — only from `*.noticed.so` origins (enforced by `isNoticedOrigin`): `ping`, `pair`,
-  `getOnboardingStatus`
-  (store recipe+account+`noticedOrigin`, set the six-hourly sync check; it never requests permissions),
-  `getCachedScan`, `syncConfirmed`.
-- `onMessage` (internal) — `getStatus`, `scanNow`, `setTestMode`, `getSyncHistory`. No UI sends these
+- `onMessageExternal` — only from first-party pages (`asknoticed.com`, `www.asknoticed.com`, `*.noticed.so`;
+  `accountOriginForSender`): `ping`, `pair`, `getOnboardingStatus`
+  (store recipe+account, set the six-hourly sync check; it never requests permissions),
+  `getCachedScan`, `syncConfirmed`, `syncFailed`, `retrySync`, and the page relay (NT-379, 1.6.0):
+  `sessionAvailable`, `getRelayWork`, `relayDone`, `handoffBlocked`. Whichever first-party page pairs,
+  the stored `noticedOrigin` is `https://asknoticed.com` (`ACCOUNT_ORIGIN`).
+- **The service worker never fetches noticed (NT-379).** Failure reports queue in storage and a signed-in
+  noticed page posts them (`getRelayWork` → `POST /api/connectors/scan-failure` → `relayDone`); a failed
+  scan sets `needsRecipe` and the page re-pairs. A sync tab opens without a session check; a signed-out
+  `/x/sync` page sends `handoffBlocked` and closes, which pauses sync tabs for 24 hours until a signed-in
+  page sends `sessionAvailable`, the user pairs, or noticed.so's session cookie appears. The shared wire
+  types live in `src/lib/page-relay-contract.ts`, copied byte-identical into the noticed repository. The
+  `https://*.noticed.so/*` host permission stays in the manifest so no user sees a permission change;
+  only `cookies.onChanged` uses it.
+- `onMessage` (internal) — `getStatus`, `scanNow`, `setTestMode`. No UI sends these
   since the popup was removed; they remain the extension's internal control surface and tests drive scans
   through them. To cap scans in a dev build, run `chrome.storage.local.set({ testMode: true })` in the
   service-worker console (a worker's own `runtime.sendMessage` never reaches its `onMessage`).

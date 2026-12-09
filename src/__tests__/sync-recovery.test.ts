@@ -17,7 +17,7 @@ async function send(message: unknown): Promise<any> {
 }
 const settle = () => new Promise(r => setTimeout(r, 30));
 async function seed(payload = complete, extra = {}) {
-  await browser().storage.local.set({ account, recipe, recipes: { x: recipe }, noticedOrigin: sender.origin, pendingScans: { x: { source: "x", ingestPath: recipe.ingestPath, payload, count: 0, accountKey: "id:a1", id: "scan-1" } }, syncTabIds: { x: 42 }, ...extra });
+  await browser().storage.local.set({ account, recipe, recipes: { x: recipe }, noticedOrigin: "https://asknoticed.com", pendingScans: { x: { source: "x", ingestPath: recipe.ingestPath, payload, count: 0, accountKey: "id:a1", id: "scan-1" } }, syncTabIds: { x: 42 }, ...extra });
 }
 beforeEach(async () => { registerListenersForTest(); await settle(); });
 
@@ -108,9 +108,7 @@ it.each([["x_extension", "x"], ["x", "x_extension"]])("re-pairing %s pending dat
   await settle();
 
   const state = await browser().storage.local.get(null) as any;
-  expect(fetcher).toHaveBeenCalledExactlyOnceWith(
-    sender.origin + "/api/linkedin/extension/recipe?handoff=1", expect.objectContaining({ credentials: "include" }),
-  );
+  expect(fetcher).not.toHaveBeenCalled(); // 1.6.0 never asks noticed for a session
   expect(state.scanInProgress).not.toBe(true);
   expect(state.pendingScans).toHaveProperty(pendingSource);
 });
@@ -121,7 +119,7 @@ it("account switches discard recovery state", async () => {
   expect((await browser().storage.local.get(null)).syncRecovery).toEqual({});
 });
 
-it("a user retry becomes visible as recovery and requests a fresh recipe after sign-in", async () => {
+it("a user retry becomes visible as recovery and scans with the paired recipe", async () => {
   await seed(complete, { scanFailures: { x: { message: "Try again." } }, syncRecovery: { x: { rescans: 1, uploads: 2, status: "needs_attention" } } });
   const fetcher = vi.fn(async () => ({ ok:true, json:async () => ({recipe,account}) }) as Response);
   globalThis.fetch = fetcher;
@@ -132,8 +130,7 @@ it("a user retry becomes visible as recovery and requests a fresh recipe after s
   const state = await browser().storage.local.get(null) as any;
   expect(state.syncRecovery.x.status).toBe("retrying");
   expect(state.scanFailures?.x).toBeUndefined();
-  expect(state.scanNeedsRecipeRefresh).toBe(true);
-  expect(fetcher).not.toHaveBeenCalled(); // recipe refresh follows the cookie gate
+  expect(fetcher).not.toHaveBeenCalled(); // the scan waits on the cookie gate, never on noticed
   release(null); await settle();
 });
 
@@ -212,7 +209,6 @@ it.each(["x_extension", "x"])("manual retry requested as %s clears the legacy im
     expect(state.pendingScans).toEqual({});
     expect(state.syncRecovery).toEqual({ x: { rescans: 0, uploads: 0, status: "retrying" } });
     expect(state.scanFailures).toEqual({});
-    expect(state.scanNeedsRecipeRefresh).toBe(true);
     expect(remove).toHaveBeenCalledWith(42);
   } finally {
     release?.(null); await settle();

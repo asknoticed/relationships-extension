@@ -62,16 +62,13 @@ function inProgress(extra: Record<string, unknown> = {}): Record<string, unknown
 const account = { id: "acct-1", displayName: "Test User" };
 
 describe("source owner binding", () => {
-  it("reports a terminal scan with its original timing and retries the same receipt when offline", async () => {
+  it("queues a terminal scan's failure report with its original timing for a signed-in page to deliver", async () => {
     const chrome = getChrome();
     sw.registerListeners();
-    const alarm = vi.spyOn(chrome.alarms, "create");
     const accountId = "a4d15fea-9f45-4ed8-9115-dde4ec3cd97e";
     const startedAt = Date.now() - 20_000;
-    const origin = "https://www.noticed.so";
-    const report = vi.fn<typeof fetch>()
-      .mockRejectedValueOnce(new TypeError("offline"))
-      .mockResolvedValue(new Response(null, { status: 204 }));
+    const origin = "https://asknoticed.com";
+    const report = vi.fn<typeof fetch>();
     vi.stubGlobal("fetch", report);
     await chrome.storage.local.set({
       recipe: { ...recipe, ownerAccountSource: { listPathTemplate: "/me", idPath: "id", usernamePath: "handle" } },
@@ -81,18 +78,25 @@ describe("source owner binding", () => {
 
     const fetchImpl = vi.fn<typeof fetch>().mockRejectedValue(new TypeError("provider unavailable"));
     await expect(sw.continueScan({ fetchImpl })).resolves.toMatchObject({ note: "source-account-failed" });
-    await vi.waitFor(() => expect(alarm).toHaveBeenCalledWith("scan-failure-report", { delayInMinutes: 1 }));
-    expect(report).toHaveBeenCalledTimes(1);
-    const [url, options] = report.mock.calls[0]!;
-    expect(url).toBe(origin + "/api/connectors/scan-failure");
-    expect(options).toMatchObject({ method: "POST", credentials: "include" });
-    const body = JSON.parse(options?.body as string);
-    expect(body).toEqual({ id: expect.any(String), accountId, source: "linkedin_extension", startedAt, failedAt: expect.any(Number), reason: "account_unavailable" });
-    expect(body.failedAt).toBeGreaterThan(startedAt);
-
     chrome.alarms.onAlarm.dispatch({ name: "scan-failure-report" });
-    await vi.waitFor(async () => expect((await chrome.storage.local.get(null)).failedScanReports).toEqual({}));
-    expect(report.mock.calls[1]?.[1]?.body).toBe(options?.body);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    // The extension never posts it itself (NT-379).
+    expect(report).not.toHaveBeenCalled();
+
+    const work = await new Promise<any>((resolve) => chrome.runtime.onMessageExternal.dispatch(
+      { type: "getRelayWork", accountId }, { origin }, resolve));
+    expect(work.needsRecipe).toBe(true);
+    expect(work.failureReports).toEqual([{ id: expect.any(String), accountId, source: "linkedin_extension", startedAt, failedAt: expect.any(Number), reason: "account_unavailable" }]);
+    expect(work.failureReports[0].failedAt).toBeGreaterThan(startedAt);
+
+    // An undelivered report stays; a delivered one is removed.
+    const id = work.failureReports[0].id;
+    await new Promise((resolve) => chrome.runtime.onMessageExternal.dispatch(
+      { type: "relayDone", accountId, failureReportIds: [], failed: [{ id, status: 503 }] }, { origin }, resolve));
+    expect(Object.keys((await chrome.storage.local.get(null)).failedScanReports as object)).toEqual(["linkedin_extension"]);
+    await new Promise((resolve) => chrome.runtime.onMessageExternal.dispatch(
+      { type: "relayDone", accountId, failureReportIds: [id] }, { origin }, resolve));
+    expect((await chrome.storage.local.get(null)).failedScanReports).toEqual({});
   });
   it.each(["transport", "json", "session", "session-bound"])("terminates owner %s failures and records a recoverable error", async (mode) => {
     const chrome=getChrome(); sw.registerListeners();
@@ -108,11 +112,11 @@ describe("source owner binding", () => {
   beforeEach(() => { sw.registerListeners(); });
   it("allows the exact local test origin only in a development build", () => {
     (globalThis as any).__DEV__ = false;
-    expect(sw.isNoticedOrigin("http://localhost:3011")).toBe(false);
+    expect(sw.accountOriginForSender("http://localhost:3011")).toBeNull();
     (globalThis as any).__DEV__ = true;
-    expect(sw.isNoticedOrigin("http://localhost:3011")).toBe(true);
-    expect(sw.isNoticedOrigin("http://localhost:3012")).toBe(false);
-    expect(sw.isNoticedOrigin("http://localhost.evil.example:3011")).toBe(false);
+    expect(sw.accountOriginForSender("http://localhost:3011")).toBe("http://localhost:3011");
+    expect(sw.accountOriginForSender("http://localhost:3012")).toBeNull();
+    expect(sw.accountOriginForSender("http://localhost.evil.example:3011")).toBeNull();
   });
   it("captures the owner before scanning and attaches it to the completed payload", async () => {
     const chrome = getChrome();
@@ -278,7 +282,7 @@ describe("source owner binding", () => {
     const chrome = getChrome();
     await chrome.storage.local.set({ recipe: { ...recipe, ownerAccountSource },
       recipes: { linkedin_extension: { ...recipe, ownerAccountSource }, x: xRecipe }, account,
-      noticedOrigin: "https://app.noticed.so", ...inProgress({ scanQueue: ["x"] }) });
+      noticedOrigin: "https://asknoticed.com", ...inProgress({ scanQueue: ["x"] }) });
     vi.spyOn(chrome.cookies, "get").mockResolvedValue({ name: "tok", value: "abc" });
     vi.spyOn(chrome.permissions, "contains").mockResolvedValue(true);
     vi.stubGlobal("fetch", vi.fn(async (url: string) => new Response(JSON.stringify(url.endsWith("/me")
@@ -342,6 +346,8 @@ function dispatchInternal(message: unknown): Promise<unknown> {
 }
 
 const noticedSender = { origin: "https://app.noticed.so", url: "https://app.noticed.so/x/install" };
+/** Where the extension opens noticed tabs, whichever first-party page paired (NT-379). */
+const ACCOUNT_ORIGIN = "https://asknoticed.com";
 
 async function pair() {
   const response = await dispatchExternal({ type: "pair", recipe, account }, noticedSender);
@@ -357,7 +363,7 @@ async function pair() {
 describe("service worker", () => {
   it.each(["website", "popup"])("blocks a fresh LinkedIn scan within 24 hours from %s", async (entry) => {
     sw.registerListeners(); const chrome=getChrome(); const at=Date.now()-60_000;
-    await chrome.storage.local.set({recipe,recipes:{linkedin_extension:recipe},account,noticedOrigin:"https://app.noticed.so",lastScanBySource:{linkedin_extension:{at,count:2}}});
+    await chrome.storage.local.set({recipe,recipes:{linkedin_extension:recipe},account,noticedOrigin:"https://asknoticed.com",lastScanBySource:{linkedin_extension:{at,count:2}}});
     vi.spyOn(chrome.permissions,"contains").mockResolvedValue(true);
     vi.spyOn(chrome.cookies,"get").mockResolvedValue({name:"tok",value:"abc"});
     const fetch=vi.fn();vi.stubGlobal("fetch",fetch);
@@ -368,7 +374,7 @@ describe("service worker", () => {
   });
   it("scans another network while reporting the LinkedIn cooldown",async()=>{
     sw.registerListeners();const chrome=getChrome();const at=Date.now();
-    await chrome.storage.local.set({recipe,recipes:{linkedin_extension:recipe,x:xRecipe},account,noticedOrigin:"https://app.noticed.so",lastScanAttemptBySource:{linkedin_extension:at}});
+    await chrome.storage.local.set({recipe,recipes:{linkedin_extension:recipe,x:xRecipe},account,noticedOrigin:"https://asknoticed.com",lastScanAttemptBySource:{linkedin_extension:at}});
     vi.spyOn(chrome.permissions,"contains").mockResolvedValue(true);
     vi.spyOn(chrome.cookies,"get").mockResolvedValue({name:"tok",value:"abc"});
     const fetch=vi.fn(async(url:string)=>({ok:true,status:200,json:async()=>url.includes(RECIPE_PATH)?{recipe,recipes:[recipe,xRecipe],account}:{elements:[]}}));vi.stubGlobal("fetch",fetch);
@@ -382,7 +388,7 @@ describe("service worker", () => {
   it("retains actionable recovery when a user retry is blocked by the daily limit",async()=>{
     sw.registerListeners();const chrome=getChrome();
     const original={message:"Previous failure"};
-    await chrome.storage.local.set({recipe,recipes:{linkedin_extension:recipe},account,noticedOrigin:"https://app.noticed.so",lastScanAttemptBySource:{linkedin_extension:Date.now()},scanFailures:{linkedin_extension:original},syncRecovery:{linkedin_extension:{status:"needs_attention",rescans:0,uploads:0}}});
+    await chrome.storage.local.set({recipe,recipes:{linkedin_extension:recipe},account,noticedOrigin:"https://asknoticed.com",lastScanAttemptBySource:{linkedin_extension:Date.now()},scanFailures:{linkedin_extension:original},syncRecovery:{linkedin_extension:{status:"needs_attention",rescans:0,uploads:0}}});
     const fetch=vi.fn();vi.stubGlobal("fetch",fetch);
     expect(await dispatchExternal({type:"retrySync",source:"linkedin_extension",accountId:account.id},noticedSender)).toMatchObject({ok:false,error:"rate_limited"});
     expect(await chrome.storage.local.get(null)).toMatchObject({scanFailures:{linkedin_extension:original},syncRecovery:{linkedin_extension:{status:"needs_attention"}}});
@@ -390,7 +396,7 @@ describe("service worker", () => {
   });
   it("persists attempt throttling through worker restart and permits a fresh scan at the 24-hour boundary", async()=>{
     sw.registerListeners();const chrome=getChrome();const at=Date.now()-86400000+1;
-    await chrome.storage.local.set({recipe,recipes:{linkedin_extension:recipe},account,noticedOrigin:"https://app.noticed.so",lastScanAttemptBySource:{linkedin_extension:at}});
+    await chrome.storage.local.set({recipe,recipes:{linkedin_extension:recipe},account,noticedOrigin:"https://asknoticed.com",lastScanAttemptBySource:{linkedin_extension:at}});
     const clock = vi.spyOn(Date,"now").mockReturnValue(at+86400000-1);
     try {
     vi.spyOn(chrome.permissions,"contains").mockResolvedValue(true);
@@ -415,7 +421,7 @@ describe("service worker", () => {
       recipe,
       recipes: { linkedin_extension: recipe, x: xRecipe },
       account,
-      noticedOrigin: "https://app.noticed.so",
+      noticedOrigin: "https://asknoticed.com",
       ...inProgress({ scanItems: [{ id: "keep" }], scanQueue: [] }),
     });
     vi.spyOn(chrome.permissions, "contains").mockResolvedValue(true);
@@ -429,7 +435,7 @@ describe("service worker", () => {
   });
   it("queues the missing source of an overlapping popup plan without replacing the active checkpoint",async()=>{
     sw.registerListeners();const chrome=getChrome();
-    await chrome.storage.local.set({recipe,recipes:{linkedin_extension:recipe,x:xRecipe},account,noticedOrigin:"https://app.noticed.so",...inProgress({scanItems:[{id:"keep"}],scanQueue:[]})});
+    await chrome.storage.local.set({recipe,recipes:{linkedin_extension:recipe,x:xRecipe},account,noticedOrigin:"https://asknoticed.com",...inProgress({scanItems:[{id:"keep"}],scanQueue:[]})});
     vi.spyOn(chrome.permissions,"contains").mockResolvedValue(true);
     await dispatchInternal({type:"scanNow"});
     expect(await chrome.storage.local.get(null)).toMatchObject({scanSource:"linkedin_extension",scanItems:[{id:"keep"}],scanQueue:["x"]});
@@ -441,7 +447,7 @@ describe("service worker", () => {
   });
 
   it("accepts a first-party scan request only for the paired account and acknowledges without a popup", async () => {
-    await getChrome().storage.local.set({recipe,recipes:{linkedin_extension:recipe},account,noticedOrigin:"https://app.noticed.so"});
+    await getChrome().storage.local.set({recipe,recipes:{linkedin_extension:recipe},account,noticedOrigin:"https://asknoticed.com"});
     vi.spyOn(getChrome().permissions,"request");
     vi.spyOn(getChrome().permissions,"contains").mockResolvedValue(true);
     vi.spyOn(getChrome().cookies,"get").mockResolvedValue({name:"tok",value:"abc"});
@@ -453,14 +459,14 @@ describe("service worker", () => {
     expect(getChrome().permissions.request).not.toHaveBeenCalled();
   });
   it("rejects another account's external scan without changing pairing or making requests", async () => {
-    await getChrome().storage.local.set({recipe,recipes:{linkedin_extension:recipe},account,noticedOrigin:"https://app.noticed.so"});
+    await getChrome().storage.local.set({recipe,recipes:{linkedin_extension:recipe},account,noticedOrigin:"https://asknoticed.com"});
     const fetch=vi.fn();vi.stubGlobal("fetch",fetch);
     expect(await dispatchExternal({type:"scanNow",source:"linkedin_extension",accountId:"other"},noticedSender)).toMatchObject({ok:false,error:"account_mismatch"});
     expect(fetch).not.toHaveBeenCalled();
     expect((await getChrome().storage.local.get(null)).account).toMatchObject(account);
   });
   it("reports permission and sign-in requirements without prompting from a webpage", async () => {
-    await getChrome().storage.local.set({recipe,recipes:{linkedin_extension:recipe},account,noticedOrigin:"https://app.noticed.so"});
+    await getChrome().storage.local.set({recipe,recipes:{linkedin_extension:recipe},account,noticedOrigin:"https://asknoticed.com"});
     vi.spyOn(getChrome().permissions,"request");
     const permissions=vi.spyOn(getChrome().permissions,"contains").mockResolvedValue(false);
     const message={type:"scanNow",source:"linkedin_extension",accountId:account.id};
@@ -474,7 +480,7 @@ describe("service worker", () => {
     expect(await dispatchExternal({type:"ping"},noticedSender)).toMatchObject({ok:true,websiteScan:1,linkedinDailyScan:1,xDailyScan:1});
   });
   it("starts an X scan from the website and records the attempt under the served X source", async () => {
-    await getChrome().storage.local.set({recipe,recipes:{linkedin_extension:recipe,x:xRecipe},account,noticedOrigin:"https://app.noticed.so"});
+    await getChrome().storage.local.set({recipe,recipes:{linkedin_extension:recipe,x:xRecipe},account,noticedOrigin:"https://asknoticed.com"});
     vi.spyOn(getChrome().permissions,"request");
     vi.spyOn(getChrome().permissions,"contains").mockResolvedValue(true);
     vi.spyOn(getChrome().cookies,"get").mockResolvedValue({name:"tok",value:"abc"});
@@ -491,7 +497,7 @@ describe("service worker", () => {
   });
   it("holds website X scans to one a day, counted from the last attempt or sync", async () => {
     const at=Date.now()-60_000;
-    await getChrome().storage.local.set({recipe,recipes:{linkedin_extension:recipe,x:xRecipe},account,noticedOrigin:"https://app.noticed.so",lastScanAttemptBySource:{x:at}});
+    await getChrome().storage.local.set({recipe,recipes:{linkedin_extension:recipe,x:xRecipe},account,noticedOrigin:"https://asknoticed.com",lastScanAttemptBySource:{x:at}});
     vi.spyOn(getChrome().permissions,"contains").mockResolvedValue(true);
     vi.spyOn(getChrome().cookies,"get").mockResolvedValue({name:"tok",value:"abc"});
     const fetch=vi.fn();vi.stubGlobal("fetch",fetch);
@@ -504,7 +510,7 @@ describe("service worker", () => {
     expect((await getChrome().storage.local.get(null)).scanInProgress).not.toBe(true);
   });
   it("reports X signed out without recording an attempt, so the next open can still scan", async () => {
-    await getChrome().storage.local.set({recipe,recipes:{linkedin_extension:recipe,x:xRecipe},account,noticedOrigin:"https://app.noticed.so"});
+    await getChrome().storage.local.set({recipe,recipes:{linkedin_extension:recipe,x:xRecipe},account,noticedOrigin:"https://asknoticed.com"});
     vi.spyOn(getChrome().permissions,"contains").mockResolvedValue(true);
     vi.spyOn(getChrome().cookies,"get").mockResolvedValue(null);
     const fetch=vi.fn();vi.stubGlobal("fetch",fetch);
@@ -515,7 +521,7 @@ describe("service worker", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
   it("reports X access the user withheld and X not paired", async () => {
-    await getChrome().storage.local.set({recipe,recipes:{linkedin_extension:recipe,x:xRecipe},account,noticedOrigin:"https://app.noticed.so"});
+    await getChrome().storage.local.set({recipe,recipes:{linkedin_extension:recipe,x:xRecipe},account,noticedOrigin:"https://asknoticed.com"});
     vi.spyOn(getChrome().permissions,"contains").mockResolvedValue(false);
     expect(await dispatchExternal({type:"scanNow",source:"x_extension",accountId:account.id},noticedSender)).toMatchObject({ok:false,error:"permission_required"});
     await getChrome().storage.local.set({recipes:{linkedin_extension:recipe}});
@@ -523,26 +529,26 @@ describe("service worker", () => {
     expect(await dispatchExternal({type:"scanNow",source:"gmail",accountId:account.id},noticedSender)).toMatchObject({ok:false,error:"unsupported_source"});
   });
   it("reuses an active scan and rejects non-first-party senders", async () => {
-    await getChrome().storage.local.set({recipe,recipes:{linkedin_extension:recipe},account,noticedOrigin:"https://app.noticed.so",...inProgress({scanAccountId:"id:acct-1"})});
+    await getChrome().storage.local.set({recipe,recipes:{linkedin_extension:recipe},account,noticedOrigin:"https://asknoticed.com",...inProgress({scanAccountId:"id:acct-1"})});
     const message={type:"scanNow",source:"linkedin_extension",accountId:account.id};
     expect(await dispatchExternal(message,noticedSender)).toMatchObject({ok:true,status:"already_running"});
     expect(await dispatchExternal(message,{origin:"https://evil.example"})).toBeUndefined();
   });
 
   it("reports retryable busy when only X is active instead of claiming LinkedIn is running", async()=>{
-    await getChrome().storage.local.set({recipe,recipes:{linkedin_extension:recipe,x:xRecipe},account,noticedOrigin:"https://app.noticed.so",...inProgress({scanSource:"x",scanQueue:[],scanAccountId:"id:acct-1"})});
+    await getChrome().storage.local.set({recipe,recipes:{linkedin_extension:recipe,x:xRecipe},account,noticedOrigin:"https://asknoticed.com",...inProgress({scanSource:"x",scanQueue:[],scanAccountId:"id:acct-1"})});
     expect(await dispatchExternal({type:"scanNow",source:"linkedin_extension",accountId:account.id},noticedSender)).toMatchObject({ok:false,error:"source_busy"});
     await getChrome().storage.local.set({scanQueue:["linkedin_extension"]});
     expect(await dispatchExternal({type:"scanNow",source:"linkedin_extension",accountId:account.id},noticedSender)).toMatchObject({ok:true,status:"already_running"});
   });
   it("does not mistake an unknown cookie probe for signed out",async()=>{
-    await getChrome().storage.local.set({recipe,recipes:{linkedin_extension:recipe},account,noticedOrigin:"https://app.noticed.so"});
+    await getChrome().storage.local.set({recipe,recipes:{linkedin_extension:recipe},account,noticedOrigin:"https://asknoticed.com"});
     vi.spyOn(getChrome().permissions,"contains").mockResolvedValue(true);
     vi.spyOn(getChrome().cookies,"get").mockRejectedValue(new Error("transient cookie failure"));
     expect(await dispatchExternal({type:"scanNow",source:"linkedin_extension",accountId:account.id},noticedSender)).toMatchObject({ok:false,error:"request_failed"});
   });
   it.each([false, true])("preserves an idle X queue when a website scan arrives (queue during probe: %s)", async (duringProbe) => {
-    await getChrome().storage.local.set({recipe,recipes:{linkedin_extension:recipe,x:xRecipe},account,noticedOrigin:"https://app.noticed.so",scanInProgress:false,scanSource:"linkedin_extension",scanQueue:duringProbe ? [] : ["x"]});
+    await getChrome().storage.local.set({recipe,recipes:{linkedin_extension:recipe,x:xRecipe},account,noticedOrigin:"https://asknoticed.com",scanInProgress:false,scanSource:"linkedin_extension",scanQueue:duringProbe ? [] : ["x"]});
     vi.spyOn(getChrome().permissions,"contains").mockResolvedValue(true);
     vi.spyOn(getChrome().cookies,"get").mockImplementationOnce(async()=>{
       if (duringProbe) await getChrome().storage.local.set({scanInProgress:false,scanQueue:["x"]});
@@ -556,12 +562,12 @@ describe("service worker", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
   it("reuses LinkedIn queued between sources without changing the queue", async()=>{
-    await getChrome().storage.local.set({recipe,recipes:{linkedin_extension:recipe,x:xRecipe},account,noticedOrigin:"https://app.noticed.so",scanInProgress:false,scanQueue:["x","linkedin_extension"]});
+    await getChrome().storage.local.set({recipe,recipes:{linkedin_extension:recipe,x:xRecipe},account,noticedOrigin:"https://asknoticed.com",scanInProgress:false,scanQueue:["x","linkedin_extension"]});
     expect(await dispatchExternal({type:"scanNow",source:"linkedin_extension",accountId:account.id},noticedSender)).toMatchObject({ok:true,status:"already_running"});
     expect((await getChrome().storage.local.get(null)).scanQueue).toEqual(["x","linkedin_extension"]);
   });
   it("checks source admission atomically when X starts during the sign-in probe",async()=>{
-    await getChrome().storage.local.set({recipe,recipes:{linkedin_extension:recipe,x:xRecipe},account,noticedOrigin:"https://app.noticed.so"});
+    await getChrome().storage.local.set({recipe,recipes:{linkedin_extension:recipe,x:xRecipe},account,noticedOrigin:"https://asknoticed.com"});
     vi.spyOn(getChrome().permissions,"contains").mockResolvedValue(true);
     vi.spyOn(getChrome().cookies,"get").mockImplementation(async()=>{
       await getChrome().storage.local.set(inProgress({scanSource:"x",scanQueue:[],scanAccountId:"id:acct-1"}));
@@ -571,7 +577,7 @@ describe("service worker", () => {
     expect((await getChrome().storage.local.get(null)).scanSource).toBe("x");
   });
   it.each(["alarm", "permission"])("preserves a website-started scan when the %s starter resumes its permission probe", async (starter) => {
-    await getChrome().storage.local.set({recipe,recipes:{linkedin_extension:recipe,x:xRecipe},account,noticedOrigin:"https://app.noticed.so"});
+    await getChrome().storage.local.set({recipe,recipes:{linkedin_extension:recipe,x:xRecipe},account,noticedOrigin:"https://asknoticed.com"});
     let releaseProbe!: (granted: boolean)=>void;
     let probeSeen!: ()=>void;
     let releaseFetch!: ()=>void;
@@ -612,7 +618,8 @@ describe("service worker", () => {
     const stored = await chrome.storage.local.get(null);
     expect(stored.recipe).toMatchObject({ targetOrigin: recipe.targetOrigin });
     expect(stored.account).toMatchObject({ id: "acct-1" });
-    expect(stored.noticedOrigin).toBe("https://app.noticed.so");
+    // A noticed.so page pairs, but tabs open on asknoticed.com (NT-379).
+    expect(stored.noticedOrigin).toBe("https://asknoticed.com");
 
     expect(createAlarm).toHaveBeenCalledWith("scan", { periodInMinutes: 360 });
     // pair must always ack — requesting permission here would throw (no gesture)
@@ -649,7 +656,7 @@ describe("service worker", () => {
       recipe,
       recipes: { linkedin_extension: recipe },
       account,
-      noticedOrigin: "https://app.noticed.so",
+      noticedOrigin: "https://asknoticed.com",
     });
   }
 
@@ -738,7 +745,7 @@ describe("service worker", () => {
       recipe,
       recipes: { linkedin_extension: recipe },
       account,
-      noticedOrigin: "https://app.noticed.so",
+      noticedOrigin: "https://asknoticed.com",
       pendingScans: {
         linkedin_extension: {
           source: "linkedin_extension",
@@ -762,31 +769,26 @@ describe("service worker", () => {
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
 
     expect(createTab).toHaveBeenCalledWith({
-      url: "https://app.noticed.so/x/sync?ext_id=test-extension-id&source=linkedin_extension",
+      url: "https://asknoticed.com/x/sync?ext_id=test-extension-id&source=linkedin_extension",
       active: false,
     });
-    expect(fetchSpy).toHaveBeenCalledExactlyOnceWith(
-      noticedSender.origin + "/api/linkedin/extension/recipe?handoff=1", expect.objectContaining({ credentials: "include" }),
-    );
+    // No session check of its own: the sync page handles sign-in (NT-379).
+    expect(fetchSpy).not.toHaveBeenCalled();
     const stored = await chrome.storage.local.get(null);
     expect(stored.pendingScans).toMatchObject({
       linkedin_extension: { count: 1, ingestPath: correlatedPath },
     });
   });
 
-  it("3g. re-pairing replaces a handoff tab that redirected away", async () => {
+  it("3g. re-pairing replaces a handoff tab that was closed", async () => {
     const chrome = getChrome();
-    vi.stubGlobal("fetch", async () => Response.json({ account }));
     const createTab = vi.spyOn(chrome.tabs, "create");
-    vi.spyOn(chrome.tabs, "get").mockResolvedValueOnce({
-      id: 99,
-      url: "http://localhost:3000/oauth/callback",
-    });
+    vi.spyOn(chrome.tabs, "get").mockRejectedValue(new Error("No tab with id: 99"));
     await chrome.storage.local.set({
       recipe,
       recipes: { linkedin_extension: recipe },
       account,
-      noticedOrigin: "https://app.noticed.so",
+      noticedOrigin: "https://asknoticed.com",
       pendingScans: {
         linkedin_extension: {
           source: "linkedin_extension",
@@ -802,7 +804,7 @@ describe("service worker", () => {
 
     expect(chrome.tabs.get).toHaveBeenCalledWith(99);
     expect(createTab).toHaveBeenCalledWith({
-      url: "https://app.noticed.so/x/sync?ext_id=test-extension-id&source=linkedin_extension",
+      url: "https://asknoticed.com/x/sync?ext_id=test-extension-id&source=linkedin_extension",
       active: false,
     });
     const stored = await chrome.storage.local.get(null);
@@ -816,7 +818,7 @@ describe("service worker", () => {
       recipe,
       recipes: { linkedin_extension: recipe, x: xRecipe },
       account,
-      noticedOrigin: "https://app.noticed.so",
+      noticedOrigin: "https://asknoticed.com",
       pendingScans: {
         linkedin_extension: {
           source: "linkedin_extension",
@@ -957,7 +959,7 @@ describe("service worker", () => {
       recipe,
       recipes: { linkedin_extension: recipe },
       account: { email: "first@example.com" },
-      noticedOrigin: "https://app.noticed.so",
+      noticedOrigin: "https://asknoticed.com",
       pendingScans: {
         linkedin_extension: {
           source: "linkedin_extension",
@@ -991,7 +993,7 @@ describe("service worker", () => {
       recipe,
       recipes: { linkedin_extension: recipe },
       account: null,
-      noticedOrigin: "https://app.noticed.so",
+      noticedOrigin: "https://asknoticed.com",
       pendingScans: {
         linkedin_extension: {
           source: "linkedin_extension",
@@ -1020,7 +1022,7 @@ describe("service worker", () => {
       recipe,
       recipes: { linkedin_extension: recipe },
       account: { email: "same@example.com" },
-      noticedOrigin: "https://app.noticed.so",
+      noticedOrigin: "https://asknoticed.com",
       pendingScans: {
         linkedin_extension: {
           source: "linkedin_extension",
@@ -1057,7 +1059,7 @@ describe("service worker", () => {
       recipe,
       recipes: { linkedin_extension: recipe },
       account: { id: "acct-1", email: "same@example.com" },
-      noticedOrigin: "https://app.noticed.so",
+      noticedOrigin: "https://asknoticed.com",
       pendingScans: {
         linkedin_extension: {
           source: "linkedin_extension",
@@ -1090,7 +1092,7 @@ describe("service worker", () => {
       recipe,
       recipes: { linkedin_extension: recipe },
       account: { id: "acct-1", email: "same@example.com" },
-      noticedOrigin: "https://app.noticed.so",
+      noticedOrigin: "https://asknoticed.com",
       ...inProgress({ scanAccountId: "id:acct-1" }),
     });
 
@@ -1160,7 +1162,7 @@ describe("service worker", () => {
     // steals focus, carries the source it scanned, and its id is persisted so
     // syncConfirmed can close it.
     expect(tabSpy).toHaveBeenCalledWith({
-      url: `https://app.noticed.so/x/sync?ext_id=${getChrome().runtime.id}&source=linkedin_extension`,
+      url: `https://asknoticed.com/x/sync?ext_id=${getChrome().runtime.id}&source=linkedin_extension`,
       active: false,
     });
     expect(stored.syncTabId).toBe(1);
@@ -1365,75 +1367,13 @@ describe("service worker", () => {
     expect(stored.syncTabId ?? null).toBeNull();
   });
 
-  it("10. getSyncHistory fetches /api/sync/runs and filters out the excluded source", async () => {
-    await pair(); // noticedOrigin = https://app.noticed.so
-    const fetchSpy = vi.fn(async () => ({
-      ok: true,
-      status: 200,
-      json: async () => ({
-        runs: [
-          { source: "linkedin_extension", kind: "relationships", itemCount: 5, status: "succeeded", startedAt: "t1", finishedAt: "t1" },
-          { source: "linkedin_export", kind: "relationships", itemCount: 9, status: "succeeded", startedAt: "t0", finishedAt: "t0" },
-        ],
-      }),
-    }));
-    (globalThis as unknown as { fetch: typeof fetch }).fetch = fetchSpy as unknown as typeof fetch;
-
-    const res = (await dispatchInternal({ type: "getSyncHistory" })) as { runs: Array<{ source: string }> };
-    expect(fetchSpy).toHaveBeenCalledWith("https://app.noticed.so/api/sync/runs", { credentials: "include" });
-    expect(res.runs).toHaveLength(1);
-    expect(res.runs[0].source).toBe("linkedin_extension");
-  });
-
-  it("11. getSyncHistory surfaces noticed-signin on 401", async () => {
-    await pair();
-    (globalThis as unknown as { fetch: typeof fetch }).fetch = vi.fn(async () => ({ ok: false, status: 401 })) as unknown as typeof fetch;
-    const res = (await dispatchInternal({ type: "getSyncHistory" })) as { needs?: string };
-    expect(res.needs).toBe("noticed-signin");
-  });
-
-  it("12. getSyncHistory with no noticedOrigin returns empty runs", async () => {
-    // do NOT pair → noticedOrigin is unset
-    const fetchSpy = vi.fn();
-    (globalThis as unknown as { fetch: typeof fetch }).fetch = fetchSpy as unknown as typeof fetch;
-
-    const res = (await dispatchInternal({ type: "getSyncHistory" })) as { runs: unknown[] };
-    expect(res.runs).toHaveLength(0);
-    expect(fetchSpy).not.toHaveBeenCalled();
-  });
-
-  it("13. getSyncHistory returns error on a non-401 failure", async () => {
-    await pair();
-    (globalThis as unknown as { fetch: typeof fetch }).fetch = vi.fn(async () => ({ ok: false, status: 500 })) as unknown as typeof fetch;
-    const res = (await dispatchInternal({ type: "getSyncHistory" })) as { error?: boolean; runs: unknown[] };
-    expect(res.error).toBe(true);
-    expect(res.runs).toHaveLength(0);
-  });
-
-  it("14. getSyncHistory returns error when fetch throws", async () => {
-    await pair();
-    (globalThis as unknown as { fetch: typeof fetch }).fetch = vi.fn(async () => {
-      throw new Error("network");
-    }) as unknown as typeof fetch;
-    const res = (await dispatchInternal({ type: "getSyncHistory" })) as { error?: boolean; runs: unknown[] };
-    expect(res.error).toBe(true);
-    expect(res.runs).toHaveLength(0);
-  });
-
   // ── Checkpoint + resume (E1/E3) ─────────────────────────────────────────────
 
   // A full page each time → 3 full pages then a short page (cap is 5 here).
-  //
-  // The service worker also GETs the noticed recipe endpoint at the start of a
-  // scan. This fixture serves only the TARGET SITE, so it answers the recipe URL
-  // with a 404 — which is the "no fresh recipe available" path: the scan falls
-  // back to the cached (paired) recipe, exactly as it behaved before the refresh
-  // existed. Crucially it does NOT advance `call`, so the page sequence (and the
-  // per-test page-count assertions) are unaffected by the recipe request.
+  // The extension makes no noticed request (NT-379), so every call is a page.
   function makeFullThenShortFetch(fullPages: number) {
     let call = 0;
-    return vi.fn(async (url: string) => {
-      if (String(url).includes(RECIPE_PATH)) return { ok: false, status: 404 } as Response;
+    return vi.fn(async (_url: string) => {
       call += 1;
       const elements =
         call <= fullPages
@@ -1776,60 +1716,6 @@ describe("service worker", () => {
 
   // ── Reconcile from server history (E5) ──────────────────────────────────────
 
-  it("24. getSyncHistory reconciles local state from the newest extension run: clears stale needs + stamps lastScanAt/lastScanCount", async () => {
-    const chrome = getChrome();
-    await pair(); // excludeSources = ["linkedin_export"]
-    // local state is diverged: a stale noticed-signin + no lastScanAt, even
-    // though the server recorded a successful extension sync.
-    await chrome.storage.local.set({ needs: "noticed-signin", lastScanAt: null, lastScanCount: null });
-
-    (globalThis as unknown as { fetch: typeof fetch }).fetch = vi.fn(async () => ({
-      ok: true,
-      status: 200,
-      json: async () => ({
-        runs: [
-          { source: "linkedin_extension", kind: "relationships", itemCount: 412, status: "succeeded", startedAt: "2026-06-20T00:00:00Z", finishedAt: "2026-06-20T00:00:00Z" },
-          { source: "linkedin_export", kind: "relationships", itemCount: 9, status: "succeeded", startedAt: "2026-06-19T00:00:00Z", finishedAt: "2026-06-19T00:00:00Z" },
-        ],
-      }),
-    })) as unknown as typeof fetch;
-
-    const res = (await dispatchInternal({ type: "getSyncHistory" })) as { runs: Array<{ source: string }> };
-    // still filters the excluded source out of the returned list
-    expect(res.runs).toHaveLength(1);
-    expect(res.runs[0].source).toBe("linkedin_extension");
-
-    const stored = await chrome.storage.local.get(null);
-    // stale needs cleared + lastScan stamped from the newest extension run
-    expect(stored.needs ?? null).toBeNull();
-    expect(typeof stored.lastScanAt).toBe("number");
-    expect(stored.lastScanAt as number).toBe(new Date("2026-06-20T00:00:00Z").getTime());
-    expect(stored.lastScanCount).toBe(412);
-  });
-
-  it("25. getSyncHistory does NOT clobber a newer local lastScanAt with an older run", async () => {
-    const chrome = getChrome();
-    await pair();
-    const newer = new Date("2026-06-23T00:00:00Z").getTime();
-    await chrome.storage.local.set({ needs: null, lastScanAt: newer, lastScanCount: 500 });
-
-    (globalThis as unknown as { fetch: typeof fetch }).fetch = vi.fn(async () => ({
-      ok: true,
-      status: 200,
-      json: async () => ({
-        runs: [
-          { source: "linkedin_extension", kind: "relationships", itemCount: 100, status: "succeeded", startedAt: "2026-06-20T00:00:00Z", finishedAt: "2026-06-20T00:00:00Z" },
-        ],
-      }),
-    })) as unknown as typeof fetch;
-
-    await dispatchInternal({ type: "getSyncHistory" });
-    const stored = await chrome.storage.local.get(null);
-    // local is newer → keep it
-    expect(stored.lastScanAt).toBe(newer);
-    expect(stored.lastScanCount).toBe(500);
-  });
-
   // ── NT-66 auto-scan on pair + scan-twice fix (Cause B) ──────────────────────
 
   it("26. pair auto-scans every source whose host permission is already granted (reconnect needs no click)", async () => {
@@ -1917,9 +1803,7 @@ describe("service worker", () => {
     await pair();
     await settle();
 
-    expect(fetchSpy).toHaveBeenCalledExactlyOnceWith(
-      noticedSender.origin + "/api/linkedin/extension/recipe?handoff=1", expect.objectContaining({ credentials: "include" }),
-    );
+    expect(fetchSpy).not.toHaveBeenCalled();
     expect(tabSpy).toHaveBeenCalledTimes(1);
     const stored = await chrome.storage.local.get(null);
     expect(pendingConns(stored)).toEqual([{ profileUrl: "already-scanned" }]);
@@ -1964,7 +1848,7 @@ describe("service worker", () => {
       recipe,
       recipes: { linkedin_extension: recipe, x: xRecipe },
       account,
-      noticedOrigin: "https://app.noticed.so",
+      noticedOrigin: "https://asknoticed.com",
     });
     vi.spyOn(chrome.permissions, "contains").mockResolvedValue(true);
     let releaseCookie: () => void = () => {};
@@ -1992,7 +1876,7 @@ describe("service worker", () => {
       recipe,
       recipes: { linkedin_extension: recipe, x: xRecipe },
       account,
-      noticedOrigin: "https://app.noticed.so",
+      noticedOrigin: "https://asknoticed.com",
       pendingScans: {
         linkedin_extension: {
           source: "linkedin_extension",
@@ -2029,7 +1913,7 @@ describe("service worker", () => {
       recipe,
       recipes: { linkedin_extension: recipe, x: xRecipe },
       account,
-      noticedOrigin: "https://app.noticed.so",
+      noticedOrigin: "https://asknoticed.com",
       ...inProgress({
         scanStartedAt: Date.now() - 2 * 60 * 60 * 1000,
         scanQueue: ["x"],
@@ -2059,7 +1943,7 @@ describe("service worker", () => {
       recipe,
       recipes: { linkedin_extension: recipe, x: xRecipe },
       account,
-      noticedOrigin: "https://app.noticed.so",
+      noticedOrigin: "https://asknoticed.com",
       ...inProgress({
         scanStartedAt: Date.now() - 2 * 60 * 60 * 1000,
         scanQueue: ["x"],
@@ -2079,18 +1963,17 @@ describe("service worker", () => {
     expect(stored.pendingScans).toMatchObject({ x: { count: 0 } });
   });
 
-  it("leaves the queued scan alone when the old handoff redirected to sign-in", async () => {
+  it("keeps the queued scan while a handoff is blocked and reopens it on a noticed.so sign-in", async () => {
     const chrome = getChrome();
     await settle();
-    const origin = noticedSender.origin;
+    const origin = ACCOUNT_ORIGIN;
     await chrome.storage.local.set({
       account, noticedOrigin: origin, needs: "noticed-signin",
       ...pending([{ profileUrl: "queued" }]),
-      syncTabIds: { linkedin_extension: 99 },
+      handoffBlockedAt: Date.now(),
     });
     const createTab = vi.spyOn(chrome.tabs, "create");
-    vi.spyOn(chrome.tabs, "get").mockResolvedValue({ id: 99, url: origin + "/signin" });
-    const session = vi.fn<typeof fetch>().mockImplementation(async () => Response.json(null));
+    const session = vi.fn<typeof fetch>();
     vi.stubGlobal("fetch", session);
 
     sw.registerListenersForTest();
@@ -2101,57 +1984,44 @@ describe("service worker", () => {
     expect(createTab).not.toHaveBeenCalled();
     expect(pendingConns(await chrome.storage.local.get(null))).toEqual([{ profileUrl: "queued" }]);
 
-    session.mockImplementation(async () => Response.json({ account }));
+    // Chrome still reports noticed.so session cookies (the manifest keeps that
+    // host). The asknoticed.com sync page carries that session over.
     chrome.cookies.onChanged.dispatch({
-      removed: false, cookie: { name: "__Secure-authjs.session-token", domain: "app.noticed.so" }, cause: "explicit",
+      removed: false, cookie: { name: "__Secure-authjs.session-token", domain: "www.noticed.so" }, cause: "explicit",
     });
     await vi.waitFor(() => expect(createTab).toHaveBeenCalledExactlyOnceWith({
       url: origin + "/x/sync?ext_id=test-extension-id&source=linkedin_extension",
       active: false,
     }));
+    expect(session).not.toHaveBeenCalled();
   });
 
-  it("rechecks the session if sign-in arrives during a signed-out probe", async () => {
+  it("ignores session cookies on other hosts", async () => {
     const chrome = getChrome();
     await settle();
-    const origin = noticedSender.origin;
     await chrome.storage.local.set({
-      account, noticedOrigin: origin, ...pending([{ profileUrl: "queued" }]),
+      account, noticedOrigin: ACCOUNT_ORIGIN, ...pending([{ profileUrl: "queued" }]), handoffBlockedAt: Date.now(),
     });
     const createTab = vi.spyOn(chrome.tabs, "create");
-    let release!: (response: Response) => void;
-    const firstResponse = new Promise<Response>(resolve => { release = resolve; });
-    const session = vi.fn<typeof fetch>()
-      .mockReturnValueOnce(firstResponse)
-      .mockImplementation(async () => Response.json({ account }));
-    vi.stubGlobal("fetch", session);
-
     sw.registerListenersForTest();
-    await vi.waitFor(() => expect(session).toHaveBeenCalledTimes(1));
-    try {
-      chrome.cookies.onChanged.dispatch({
-        removed: false, cookie: { name: "__Secure-authjs.session-token", domain: "app.noticed.so" }, cause: "explicit",
-      });
-      await settle();
-      expect(createTab).not.toHaveBeenCalled();
-    } finally {
-      release(Response.json(null));
-    }
-    await vi.waitFor(() => expect(createTab).toHaveBeenCalledTimes(1));
-    expect(session).toHaveBeenCalledTimes(2);
+    await settle();
+    chrome.cookies.onChanged.dispatch({
+      removed: false, cookie: { name: "__Secure-authjs.session-token", domain: "noticed.so.attacker.test" }, cause: "explicit",
+    });
+    await settle();
+    expect(createTab).not.toHaveBeenCalled();
   });
 
-  it.each([null, { account: {} }, { account: { id: "different-account" } }])("queues a newly finished scan without a verified session (%j)", async session => {
+  it("queues a newly finished scan without opening a tab while a handoff is blocked", async () => {
     const chrome = getChrome();
     await pair();
-    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockImplementation(async () => Response.json(session)));
+    await chrome.storage.local.set({ handoffBlockedAt: Date.now() });
     vi.spyOn(chrome.cookies, "get").mockResolvedValue({ name: "tok", value: "abc" });
     const createTab = vi.spyOn(chrome.tabs, "create");
 
     await expect(sw.runScan(undefined, {
       fetchImpl: async () => Response.json({ elements: [makeElement("queued")] }),
       sleep: async () => {},
-      refreshRecipes: false,
     })).resolves.toMatchObject({ ok: true, count: 1 });
 
     expect(createTab).not.toHaveBeenCalled();
@@ -2161,7 +2031,7 @@ describe("service worker", () => {
   it("hands off a fresh scan even if a previous failed broker is still open", async () => {
     const chrome = getChrome();
     await pair();
-    const url = noticedSender.origin + "/x/sync?ext_id=test-extension-id&source=linkedin_extension";
+    const url = ACCOUNT_ORIGIN + "/x/sync?ext_id=test-extension-id&source=linkedin_extension";
     await chrome.storage.local.set({
       ...pending([{ profileUrl: "old" }]),
       syncTabId: 99,
@@ -2176,8 +2046,7 @@ describe("service worker", () => {
     await expect(sw.runScan(undefined, {
       fetchImpl: async () => Response.json({ elements: [makeElement("fresh")] }),
       sleep: async () => {},
-      refreshRecipes: false,
-    })).resolves.toMatchObject({ ok: true, count: 1 });
+          })).resolves.toMatchObject({ ok: true, count: 1 });
 
     expect(createTab).toHaveBeenCalledExactlyOnceWith({ url, active: false });
     expect(removeTab).toHaveBeenCalledWith(99);
@@ -2192,7 +2061,7 @@ describe("service worker", () => {
       recipe,
       recipes: { linkedin_extension: recipe },
       account,
-      noticedOrigin: "https://app.noticed.so",
+      noticedOrigin: "https://asknoticed.com",
       pendingScans: {
         linkedin_extension: {
           source: "linkedin_extension",
@@ -2211,7 +2080,7 @@ describe("service worker", () => {
     await new Promise<void>((resolve) => setTimeout(resolve, 50));
 
     expect(createTab).toHaveBeenCalledWith({
-      url: "https://app.noticed.so/x/sync?ext_id=test-extension-id&source=linkedin_extension",
+      url: "https://asknoticed.com/x/sync?ext_id=test-extension-id&source=linkedin_extension",
       active: false,
     });
     const stored = await chrome.storage.local.get(null);
@@ -2226,7 +2095,7 @@ describe("service worker", () => {
       recipe,
       recipes: { linkedin_extension: recipe },
       account,
-      noticedOrigin: "https://app.noticed.so",
+      noticedOrigin: "https://asknoticed.com",
       pendingScans: {
         linkedin_extension: {
           source: "linkedin_extension",
@@ -2255,7 +2124,7 @@ describe("service worker", () => {
     });
     vi.spyOn(chrome.tabs, "get").mockResolvedValue({
       id: 1,
-      url: "https://app.noticed.so/x/sync?ext_id=test-extension-id&source=linkedin_extension",
+      url: "https://asknoticed.com/x/sync?ext_id=test-extension-id&source=linkedin_extension",
     });
 
     sw.registerListenersForTest();
@@ -2925,17 +2794,13 @@ describe("service worker", () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  // ── Recipe refresh at scan START (the one-scan-lag bug) ─────────────────────
+  // ── Recipes come only from pair (NT-379) ────────────────────────────────────
   //
-  // Recipes are served live so LinkedIn endpoint drift (rotating GraphQL
-  // queryIds) can be fixed WITHOUT shipping an extension. But recipes only ever
-  // arrived on `pair`, and noticed's handoff order is
-  //   scan → POST payload → re-pair (fresh recipes stored) → syncConfirmed
-  // so a scan always ran on the PREVIOUS recipe and only refreshed afterwards.
-  // Measured in prod on v1.2.6: the server was serving the messageEvents probe,
-  // the scan wrote 16 conversations with had_reply unknown, and the extension had
-  // no `hadReplyByConversation` key at all — the probe was absent from the recipe
-  // AT SCAN TIME. The fix: refresh from the server at the START of a scan.
+  // 1.2.7–1.5.x refreshed the recipe from noticed at the start of each scan. The
+  // extension no longer calls noticed: every noticed page that talks to it
+  // pairs (Connectors, Setup, and /x/sync before each upload), so a scan runs on
+  // a recipe at most one sync old, and a failed scan asks the next page to
+  // re-pair (getRelayWork → needsRecipe).
 
   /** The recipe the extension has CACHED: messages, but no messageEvents probe. */
   function withoutProbe(r: typeof liMessagesRecipe) {
@@ -2978,9 +2843,9 @@ describe("service worker", () => {
     spy.mock.calls.map((c) => String(c[0]));
   const settle = () => new Promise((r) => setTimeout(r, 30));
 
-  it("33. a server-side recipe change applies to THIS scan: the scan refreshes at START and runs the freshly-served probe (one-scan-lag fix)", async () => {
+  it("33. a scan runs on the paired recipe without asking noticed, and the next pair's recipe drives the next scan", async () => {
     const chrome = getChrome();
-    // CACHED = the previous recipe: messages, but NO messageEvents probe.
+    // Paired = the previous recipe: messages, but NO messageEvents probe.
     await dispatchExternal(
       { type: "pair", recipe: withoutProbe(liMessagesRecipe), account },
       noticedSender,
@@ -2989,19 +2854,21 @@ describe("service worker", () => {
     vi.spyOn(chrome.cookies, "get").mockResolvedValue({ name: "tok", value: "abc" });
     vi.spyOn(chrome.permissions, "contains").mockResolvedValue(true);
 
-    // noticed NOW serves the probe (the server-side activation / rotated queryId).
     const fetchSpy = makeServerFetch({ recipe: liMessagesRecipe, recipes: [liMessagesRecipe] });
     (globalThis as unknown as { fetch: typeof fetch }).fetch = fetchSpy as unknown as typeof fetch;
 
-    await dispatchInternal({ type: "scanNow" });
-    await settle();
+    await sw.runScan("linkedin_extension", { fetchImpl: fetchSpy as unknown as typeof fetch, sleep: async () => {} });
+    let urls = urlsOf(fetchSpy);
+    expect(urls.some((u) => u.includes(RECIPE_PATH))).toBe(false);
+    expect(urls.some((u) => u.includes("/msg/events"))).toBe(false);
 
-    const urls = urlsOf(fetchSpy);
-    // It refreshed from noticed …
-    expect(urls.some((u) => u.includes(RECIPE_PATH))).toBe(true);
-    // … and the scan's OUTBOUND URLs reflect the NEW recipe, not the cached one:
-    // the cached recipe has no messageEvents, so /msg/events can only have been
-    // reached via the freshly-fetched recipe. This is the bug, inverted.
+    // noticed now serves the probe; the sync page re-pairs before uploading.
+    await dispatchExternal({ type: "pair", recipe: liMessagesRecipe, account }, noticedSender);
+    await settle();
+    const nextFetch = makeServerFetch(null);
+    await sw.runScan("linkedin_extension", { fetchImpl: nextFetch as unknown as typeof fetch, sleep: async () => {} });
+    urls = urlsOf(nextFetch);
+    expect(urls.some((u) => u.includes(RECIPE_PATH))).toBe(false);
     expect(urls.some((u) => u.includes("/msg/events"))).toBe(true);
 
     const stored = await chrome.storage.local.get(null);
@@ -3010,62 +2877,8 @@ describe("service worker", () => {
     );
     expect(byCp["https://www.linkedin.com/in/jane"]).toBe(true); // two-way
     expect(byCp["https://www.linkedin.com/in/bob"]).toBe(false); // one-way
-    // the freshly-served recipe is now the cached one
-    const recipes = stored.recipes as Record<string, { messages?: { messageEvents?: unknown } }>;
-    expect(recipes.linkedin_extension?.messages?.messageEvents).toBeTruthy();
-    // connections still import, and the privacy rail holds
     expect(pendingConns(stored).length).toBe(2);
     expect(JSON.stringify(stored.pendingScans)).not.toContain("SECRET");
-  });
-
-  it("34. a FAILED recipe refresh (401/offline) never blocks the scan — it falls back to the cached recipe and completes", async () => {
-    const chrome = getChrome();
-    // CACHED = the full recipe, probe included (a user signed out of noticed).
-    await dispatchExternal({ type: "pair", recipe: liMessagesRecipe, account }, noticedSender);
-    await new Promise<void>((resolve) => setTimeout(resolve, 0));
-    vi.spyOn(chrome.cookies, "get").mockResolvedValue({ name: "tok", value: "abc" });
-    vi.spyOn(chrome.permissions, "contains").mockResolvedValue(true);
-
-    const fetchSpy = makeServerFetch(null, 401); // session expired
-    (globalThis as unknown as { fetch: typeof fetch }).fetch = fetchSpy as unknown as typeof fetch;
-
-    await dispatchInternal({ type: "scanNow" });
-    await settle();
-
-    const urls = urlsOf(fetchSpy);
-    expect(urls.some((u) => u.includes(RECIPE_PATH))).toBe(true); // it tried …
-    expect(urls.some((u) => u.includes("/msg/events"))).toBe(true); // … and scanned anyway
-
-    const stored = await chrome.storage.local.get(null);
-    expect(pendingConns(stored).length).toBe(2); // the scan completed
-    expect(stored.needs).toBe("noticed-signin"); // ready to hand off
-    const byCp = Object.fromEntries(
-      messagesPayload(stored).map((m) => [m.counterpartProfileUrl, m.had_reply]),
-    );
-    expect(byCp["https://www.linkedin.com/in/jane"]).toBe(true); // cached recipe drove it
-  });
-
-  it.each([
-    { error: "unauthorized" },
-    { recipe: { ...recipe, ownerAccountSource: {} }, recipes: [{ ...recipe, ownerAccountSource: {} }] },
-  ])("34b. a malformed 200 recipe body is NOT stored over the good cached recipe (and the scan still completes): %j", async (body) => {
-    const chrome = getChrome();
-    await dispatchExternal({ type: "pair", recipe: liMessagesRecipe, account }, noticedSender);
-    await new Promise<void>((resolve) => setTimeout(resolve, 0));
-    vi.spyOn(chrome.cookies, "get").mockResolvedValue({ name: "tok", value: "abc" });
-    vi.spyOn(chrome.permissions, "contains").mockResolvedValue(true);
-
-    const fetchSpy = makeServerFetch(body);
-    (globalThis as unknown as { fetch: typeof fetch }).fetch = fetchSpy as unknown as typeof fetch;
-
-    await dispatchInternal({ type: "scanNow" });
-    await settle();
-
-    const stored = await chrome.storage.local.get(null);
-    // The cached recipe survived intact — garbage must never clobber it.
-    const recipes = stored.recipes as Record<string, { messages?: { messageEvents?: unknown } }>;
-    expect(recipes.linkedin_extension?.messages?.messageEvents).toBeTruthy();
-    expect(pendingConns(stored).length).toBe(2); // and the scan completed
   });
 
   it("35. a RESUMED scan does NOT re-fetch the recipe — it keeps the one it started with (no mid-scan swap)", async () => {
@@ -3081,7 +2894,7 @@ describe("service worker", () => {
     // (continueScan clears the flag before the first page), so the keepalive tick
     // resumes it from the checkpoint.
     await chrome.storage.local.set(
-      inProgress({ scanCursor: 1, scanNeedsRecipeRefresh: false }),
+      inProgress({ scanCursor: 1 }),
     );
     chrome.alarms.onAlarm.dispatch({ name: "scan-tick" });
     await settle();
@@ -3140,7 +2953,7 @@ describe("X history handoff", () => {
     const chrome = getChrome();
     sw.registerListeners();
     const r = completeHistoryRecipe();
-    await chrome.storage.local.set({ recipe: r, recipes: { x: r }, account, noticedOrigin: "https://app.noticed.so",
+    await chrome.storage.local.set({ recipe: r, recipes: { x: r }, account, noticedOrigin: "https://asknoticed.com",
       ...inProgress({ scanSource: "x", scanPhaseIndex: 1, scanSelfId: "10", scanPhaseResults: { connLists: [[]], messages: [] } }),
     });
     vi.spyOn(chrome.cookies, "get").mockImplementation(async ({ name }: { name: string }) => ({ name, value: name === "twid" ? "u=10" : "csrf" }));
@@ -3288,14 +3101,14 @@ describe("X history handoff", () => {
     if (entry === "runScan") await sw.runScan("x", { fetchImpl: globalThis.fetch, sleep: async () => {}, jitter: () => 0 });
     else await dispatchInternal({ type: "scanNow", source: "x" });
     await vi.waitFor(() => expect(retriedPaths.length).toBeGreaterThan(0));
-    await vi.waitFor(() => expect(retriedPaths).toEqual([RECIPE_PATH, "/requests"]));
+    await vi.waitFor(() => expect(retriedPaths).toEqual(["/requests"]));
     await vi.waitFor(async () => expect((await chrome.storage.local.get(null)).scanItems).toMatchObject([{ visited: [expect.stringContaining("/initial"), expect.stringContaining("/requests")] }]));
     const stored = await chrome.storage.local.get(null);
     expect(stored.scanFailures).toEqual({});
     expect(stored.scanPhaseResults).toEqual({ connLists: [[]], messages: [] });
   });
 
-  it.each(["runScan", "scanNow"])("%s adopts a server-repaired recipe before resuming failed history", async (entry) => {
+  it.each(["runScan", "scanNow"])("%s scans with a recipe re-paired after a failed history pass", async (entry) => {
     const chrome = await prepareHistory();
     vi.spyOn(chrome.permissions, "contains").mockResolvedValue(true);
     const first = vi.fn()
@@ -3303,22 +3116,26 @@ describe("X history handoff", () => {
       .mockResolvedValue({ ok: false, status: 404 });
     await sw.continueScan({ fetchImpl: first });
     await sw.continueScan({ fetchImpl: first });
+    // The failure asks the next signed-in page for a fresh recipe (NT-379) …
+    expect((await chrome.storage.local.get(null)).needsRecipe).toBe(true);
     const previous = completeHistoryRecipe();
     const repaired = { ...previous, listPathTemplate: "/repaired-connections", messages: { ...previous.messages, xHistory: { ...previous.messages.xHistory, initialPath: "https://api.x.com/repaired-initial" } } };
+    // … which pairs it with the repaired one.
+    await dispatchExternal({ type: "pair", recipe: repaired, recipes: [repaired], account }, noticedSender);
+    expect((await chrome.storage.local.get(null)).needsRecipe).toBe(false);
     const paths: string[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const path = new URL(String(input)).pathname;
       paths.push(path);
-      const json = path === RECIPE_PATH ? { recipe: repaired, recipes: [repaired] }
-        : path === "/repaired-initial" ? { data: { get_initial_chat_page: { items: [], inboxCursor: { __typename: "XChatGetInboxPageEndCursor" } } } }
+      const json = path === "/repaired-initial" ? { data: { get_initial_chat_page: { items: [], inboxCursor: { __typename: "XChatGetInboxPageEndCursor" } } } }
         : { elements: [] };
       return { ok: true, json: async () => json } as Response;
     });
     if (entry === "runScan") await sw.runScan("x", { sleep: async () => {}, jitter: () => 0 });
     else await dispatchInternal({ type: "scanNow", source: "x" });
     await vi.waitFor(() => expect(paths).toContain("/repaired-initial"));
-    expect(paths[0]).toBe(RECIPE_PATH);
-    expect(paths.indexOf("/repaired-connections")).toBeGreaterThan(0);
+    expect(paths).not.toContain(RECIPE_PATH);
+    expect(paths.indexOf("/repaired-connections")).toBeGreaterThanOrEqual(0);
     expect(paths.indexOf("/repaired-connections")).toBeLessThan(paths.indexOf("/repaired-initial"));
     expect(paths).not.toContain("/requests");
     const state = await chrome.storage.local.get(null);
@@ -3421,7 +3238,7 @@ describe("X history handoff", () => {
         ? { data: { get_initial_chat_page: { items: [], inboxCursor: { __typename: "XChatGetInboxPageEndCursor" } } } }
         : { elements: [] } } as Response;
     });
-    const result = await sw.runScan("x", { fetchImpl, refreshRecipes: false, sleep: async () => {}, jitter: () => 0 });
+    const result = await sw.runScan("x", { fetchImpl, sleep: async () => {}, jitter: () => 0 });
     if (changed === "X account") {
       expect(result).toMatchObject({ note: "history-failed" });
       expect(paths).toEqual([]);
@@ -3463,7 +3280,7 @@ describe("X history handoff", () => {
     const chrome = getChrome();
     const r = completeHistoryRecipe();
     vi.spyOn(chrome.permissions, "contains").mockResolvedValue(true);
-    await chrome.storage.local.set({ recipe: r, recipes: { x: r }, account, noticedOrigin: "https://app.noticed.so",
+    await chrome.storage.local.set({ recipe: r, recipes: { x: r }, account, noticedOrigin: "https://asknoticed.com",
       ...inProgress({ scanSource: "x", scanPhaseIndex: 1, scanSelfId: "10", scanPhaseResults: { connLists: [[]], messages: [] } }),
     });
     vi.spyOn(chrome.cookies, "get").mockImplementation(async ({ name }: { name: string }) => ({ name, value: name === "twid" ? "u=10" : "csrf" }));
@@ -3589,7 +3406,7 @@ describe("network session detection", () => {
     vi.spyOn(chrome.permissions, "contains").mockResolvedValue(true);
     vi.spyOn(chrome.cookies, "get").mockResolvedValue({ name: "tok", value: "abc" });
     vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, json: async () => ({ elements: [] }) }) as Response));
-    const base = { recipe, recipes: { linkedin_extension: recipe }, account, noticedOrigin: "https://app.noticed.so" };
+    const base = { recipe, recipes: { linkedin_extension: recipe }, account, noticedOrigin: "https://asknoticed.com" };
     const scan = () => dispatchExternal({ type: "scanNow", source: "linkedin_extension", accountId: account.id }, noticedSender);
 
     await chrome.storage.local.set({ ...base, lastScanStartedAt: Date.now() });
@@ -3636,7 +3453,7 @@ describe("per-source automatic sync schedule", () => {
   const settle = () => new Promise((resolve) => setTimeout(resolve, 25));
   const HOUR = 60 * 60 * 1000;
   const DAY = 24 * HOUR;
-  const base = { recipe, recipes: { linkedin_extension: recipe }, account, noticedOrigin: "https://app.noticed.so" };
+  const base = { recipe, recipes: { linkedin_extension: recipe }, account, noticedOrigin: "https://asknoticed.com" };
   const scanFetch = () => {
     vi.spyOn(getChrome().permissions, "contains").mockResolvedValue(true);
     vi.spyOn(getChrome().cookies, "get").mockResolvedValue({ name: "tok", value: "abc" });
@@ -3723,7 +3540,7 @@ describe("per-source automatic sync schedule", () => {
     const fetchSpy = vi.fn(async (_url: string) => ({ ok: true, json: async () => ({ elements: [] }) }) as Response);
     vi.stubGlobal("fetch", fetchSpy);
     await getChrome().storage.local.set({
-      recipe: xRecipe, recipes: { x: xRecipe }, account, noticedOrigin: "https://app.noticed.so",
+      recipe: xRecipe, recipes: { x: xRecipe }, account, noticedOrigin: "https://asknoticed.com",
       lastScanBySource: {},
       lastScanAttemptBySource: { x: Date.now() - HOUR },
     });
@@ -3783,20 +3600,17 @@ describe("networks withheld after a Connectors disconnect", () => {
     expect(fetchSpy.mock.calls.filter(([url]) => String(url).startsWith(recipe.targetOrigin))).toHaveLength(0);
   });
 
-  it("drops a scan whose network noticed stopped serving at its start", async () => {
+  it("drops a scan whose network a re-pair withheld while it was scanning", async () => {
     vi.spyOn(getChrome().cookies, "get").mockResolvedValue({ name: "tok", value: "abc" });
     await getChrome().storage.local.set({
-      recipe, recipes: { linkedin_extension: recipe }, account, noticedOrigin: "https://app.noticed.so",
-      ...inProgress({ scanNeedsRecipeRefresh: true }),
+      recipe, recipes: { linkedin_extension: recipe }, account, noticedOrigin: "https://asknoticed.com",
+      ...inProgress({ scanAccountId: "id:acct-1" }),
     });
-    const fetchImpl = vi.fn(async (url: string) =>
-      String(url).includes(RECIPE_PATH)
-        ? ({ ok: true, json: async () => ({ recipe: null, recipes: [] }) } as Response)
-        : ({ ok: true, json: async () => ({ elements: [] }) } as Response));
-    vi.stubGlobal("fetch", fetchImpl);
+    await dispatchExternal({ type: "pair", recipe: null, recipes: [], account }, noticedSender);
+    const fetchImpl = vi.fn(async () => ({ ok: true, json: async () => ({ elements: [] }) }) as Response);
     const result = await sw.continueScan({ fetchImpl: fetchImpl as unknown as typeof fetch, sleep: async () => {}, jitter: () => 0 });
     expect(result).toMatchObject({ ok: false, note: "source-withdrawn" });
-    expect(fetchImpl.mock.calls.filter(([url]) => String(url).startsWith(recipe.targetOrigin))).toHaveLength(0);
+    expect(fetchImpl).not.toHaveBeenCalled();
     const stored = await getChrome().storage.local.get(null);
     expect(stored).toMatchObject({ scanInProgress: false, recipes: {} });
     expect((stored.scanFailures as Record<string, unknown> | undefined)?.linkedin_extension).toBeUndefined();

@@ -202,18 +202,11 @@ export type State = {
   /** When the current scan began — drives the stale-zombie guard. */
   scanStartedAt?: number | null;
   /**
-   * This scan still owes itself a recipe refresh. Set by the scan STARTERS
-   * (scanNow / runScan), cleared by `continueScan` the moment it refreshes —
-   * BEFORE it fetches its first page.
-   *
-   * That ordering is the whole safety argument: `flag === true` implies the scan
-   * has fetched ZERO pages, so swapping in a fresh recipe cannot contradict a
-   * phase index / cursor that was derived from the old one. Once any page is
-   * fetched the flag is false forever for that scan, so a RESUMED scan (keepalive
-   * tick, MV3 restart) re-reads the checkpoint but never re-fetches the recipe
-   * and never swaps it mid-flight.
+   * A scan failed in a way a stale recipe could explain (NT-379). The extension
+   * no longer fetches recipes itself, so the next signed-in noticed page that
+   * relays re-pairs it; `pair` clears the flag.
    */
-  scanNeedsRecipeRefresh?: boolean | null;
+  needsRecipe?: boolean | null;
   /** Actionable failures and metadata-only checkpoints, scoped to this account. */
   scanFailures?: Record<string, {
     message: string;
@@ -237,6 +230,18 @@ export type State = {
   syncTabId?: number | null;
   /** Per-source handoff tabs. Kept alongside syncTabId for older installs. */
   syncTabIds?: Record<string, number> | null;
+  /**
+   * When a hidden sync tab reported that it could not upload (signed out or
+   * another account). No sync tab reopens until a signed-in page or a pair says
+   * a session exists, or HANDOFF_BLOCK_MS passes.
+   */
+  handoffBlockedAt?: number | null;
+  /**
+   * The noticed Connectors tab, learned from the tab the extension opened and
+   * from status requests the page sends. Chrome hides the URL of tabs on hosts
+   * the extension has no permission for, so the toolbar tracks it by id.
+   */
+  connectorsTab?: { id: number; seenAt: number } | null;
 };
 
 const KEYS: (keyof State)[] = [
@@ -266,13 +271,15 @@ const KEYS: (keyof State)[] = [
   "scanOwnerAccount",
   "scanSourceSessionHash",
   "scanStartedAt",
-  "scanNeedsRecipeRefresh",
+  "needsRecipe",
   "scanFailures",
   "failedScanReports",
   "scanRetryCount",
   "scanRetryAt",
   "syncTabId",
   "syncTabIds",
+  "handoffBlockedAt",
+  "connectorsTab",
 ];
 
 /** Typed read of the full stored state (any unset key is simply absent). */

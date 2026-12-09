@@ -37,7 +37,7 @@ It's built in the open so you can verify exactly what it does.
 ## Connecting it
 
 1. Click the extension, then **Connect to noticed**.
-2. Sign in to noticed if prompted — it opens `noticed.so/x/connect` and pairs back to this extension.
+2. Sign in to noticed if prompted — it opens `asknoticed.com/connectors` and pairs back to this extension.
 3. Approve the one-time LinkedIn access prompt, then **Scan now** (or wait for the next automatic sync, every three days).
 
 ## Updating
