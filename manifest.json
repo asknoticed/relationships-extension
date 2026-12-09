@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "noticed Relationships",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "description": "Import your own LinkedIn + X relationships into noticed — privately, in your browser, as yourself.",
   "icons": {
     "16": "icons/icon16.png",
