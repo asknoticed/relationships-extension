@@ -183,8 +183,8 @@ export async function openConnectionPage(): Promise<void> {
   const { noticedOrigin, connectorsTab } = await getState();
   const origin = isAccountOrigin(noticedOrigin) ? noticedOrigin : ACCOUNT_ORIGIN;
   await access;
-  // The remembered tab is forgotten when it closes or navigates (tabs.onRemoved,
-  // tabs.onUpdated), and Connectors registers itself again when it loads.
+  // The remembered tab is the last one Connectors polled from, or the one this
+  // button opened. A closed one no longer resolves, so a new one opens.
   if (connectorsTab) {
     const open = await chrome.tabs.get(connectorsTab.id).catch(() => null);
     if (open?.id !== undefined) {
@@ -1946,8 +1946,12 @@ async function handleExternal(
     }
     case "getOnboardingStatus": {
       // Connectors (and Setup) poll this, so the asking tab is the one the
-      // toolbar button should focus.
-      if (tabId != null) await setState({ connectorsTab: { id: tabId, seenAt: Date.now() } });
+      // toolbar button should focus. Never a sync tab, which closes itself.
+      if (tabId != null) {
+        const { syncTabIds, syncTabId } = await getState();
+        const isSyncTab = syncTabId === tabId || Object.values(syncTabIds ?? {}).includes(tabId);
+        if (!isSyncTab) await setState({ connectorsTab: { id: tabId, seenAt: Date.now() } });
+      }
       sendResponse(await buildStatus());
       return;
     }
@@ -2209,26 +2213,10 @@ export function registerListeners(): void {
   // alarm exists yet, or when its cadence doesn't match the shipped
   // SCAN_CHECK_PERIOD_MINUTES (e.g. an older release's three-day alarm).
   // Chrome hides noticed tab URLs from the extension, so its tabs are tracked
-  // by id. Ids are reused across browser sessions and after a tab closes, so
-  // a closed tab is forgotten at once and every id is forgotten at startup.
-  chrome.tabs.onRemoved.addListener((tabId) => {
-    void withAccountStateMutation(async () => {
-      const { syncTabIds, syncTabId, connectorsTab } = await getState();
-      const remaining = Object.fromEntries(Object.entries(syncTabIds ?? {}).filter(([, id]) => id !== tabId));
-      const patch: Partial<State> = {};
-      if (Object.keys(remaining).length !== Object.keys(syncTabIds ?? {}).length) patch.syncTabIds = remaining;
-      if (syncTabId === tabId) patch.syncTabId = null;
-      if (connectorsTab?.id === tabId) patch.connectorsTab = null;
-      if (Object.keys(patch).length > 0) await setState(patch);
-    }).catch(() => undefined);
-  });
-  chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-    if (changeInfo?.status !== "loading") return;
-    void withAccountStateMutation(async () => {
-      const { connectorsTab } = await getState();
-      if (connectorsTab?.id === tabId) await setState({ connectorsTab: null });
-    }).catch(() => undefined);
-  });
+  // by id. Ids are unique within a browser session, so a closed tab's id just
+  // stops resolving; they are reused across sessions, so every remembered id
+  // is forgotten at startup. No tab events are watched: they would wake the
+  // worker on all browsing.
   chrome.runtime.onStartup.addListener(() => {
     void withAccountStateMutation(() => setState({ syncTabIds: {}, syncTabId: null, connectorsTab: null }))
       .catch(() => undefined);

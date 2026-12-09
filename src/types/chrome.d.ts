@@ -51,10 +51,6 @@ declare const chrome: {
     remove(tabId: number): Promise<void>;
     query(queryInfo: { url?: string | string[] }): Promise<Array<{ id?: number; windowId?: number; url?: string }>>;
     update(tabId: number, updateProperties: { active?: boolean }): Promise<{ id?: number }>;
-    /** Needs no permission; reports only the id. */
-    onRemoved: ChromeEvent<[number, unknown]>;
-    /** Without a host permission, changeInfo carries status but no URL. */
-    onUpdated: ChromeEvent<[number, { status?: string; url?: string }, unknown]>;
   };
   windows: {
     update(windowId: number, updateInfo: { focused?: boolean }): Promise<{ id?: number }>;

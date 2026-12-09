@@ -242,18 +242,18 @@ describe("sync tabs", () => {
     expect(((await browser().storage.local.get(null)) as any).account.id).toBe(other.id);
   });
 
-  it("forgets a sync tab the person closed (review P2)", async () => {
-    await browser().storage.local.set({ account, noticedOrigin: ASK, syncTabIds: { linkedin_extension: 5, x: 6 }, syncTabId: 5, connectorsTab: { id: 6, seenAt: Date.now() } });
-    browser().tabs.onRemoved.dispatch(5, {});
-    await settle();
-    let state = await browser().storage.local.get(null) as any;
-    expect(state.syncTabIds).toEqual({ x: 6 });
-    expect(state.syncTabId).toBeNull();
-    browser().tabs.onRemoved.dispatch(6, {});
-    await settle();
-    state = await browser().storage.local.get(null);
-    expect(state.syncTabIds).toEqual({});
-    expect(state.connectorsTab).toBeNull();
+  it("listens to no tab events, so ordinary browsing never wakes it", async () => {
+    const added = vi.spyOn(browser().tabs.onUpdated, "addListener");
+    const removed = vi.spyOn(browser().tabs.onRemoved, "addListener");
+    sw.registerListenersForTest();
+    expect(added).not.toHaveBeenCalled();
+    expect(removed).not.toHaveBeenCalled();
+  });
+
+  it("does not let its own sync tab claim the toolbar's Connectors slot", async () => {
+    await browser().storage.local.set({ account, noticedOrigin: ASK, syncTabIds: { linkedin_extension: 5 }, connectorsTab: { id: 42, seenAt: 1 } });
+    await send({ type: "getOnboardingStatus" }, { origin: ASK, url: SYNC_URL, tab: { id: 5 } });
+    expect(((await browser().storage.local.get(null)) as any).connectorsTab).toEqual({ id: 42, seenAt: 1 });
   });
 
   it("forgets every tab id when the browser starts, since Chrome reuses them (review P2)", async () => {

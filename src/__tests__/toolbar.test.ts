@@ -53,16 +53,12 @@ describe("toolbar button", () => {
     expect(create).not.toHaveBeenCalled();
   });
 
-  it("opens a new connection page once the remembered tab navigated somewhere else", async () => {
+  it("opens a new connection page when the remembered tab has closed", async () => {
     const chrome = getChrome();
     await chrome.storage.local.set({ connectorsTab: { id: 4, seenAt: Date.now() } });
-    vi.spyOn(chrome.tabs, "get").mockResolvedValue({ id: 4, windowId: 2 } as { id: number });
+    vi.spyOn(chrome.tabs, "get").mockRejectedValue(new Error("No tab with id: 4"));
     const create = vi.spyOn(chrome.tabs, "create");
     sw.registerListeners();
-    // Chrome reports the load but not the URL; Connectors re-registers itself
-    // when it loads again, so any navigation forgets the tab.
-    chrome.tabs.onUpdated.dispatch(4, { status: "loading" }, { id: 4 });
-    await settle();
     chrome.action.onClicked.dispatch({ id: 9 });
     await settle();
     expect(create).toHaveBeenCalledWith({ url: "https://asknoticed.com/connectors" });
