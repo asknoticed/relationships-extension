@@ -219,6 +219,62 @@ describe("sync tabs", () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
+  it("refuses an account switch from its own sync tab and waits instead (review P1)", async () => {
+    await browser().storage.local.set({
+      account, noticedOrigin: ASK, pendingScans: pendingScan(), syncTabIds: { linkedin_extension: 5 }, syncTabId: 5,
+    });
+    const remove = vi.spyOn(browser().tabs, "remove");
+    const other = { id: "6f1c2b3a-0000-4000-8000-0000000000ff", displayName: "Someone Else" };
+    expect(await send({ type: "pair", recipe, recipes: [recipe], account: other }, { origin: ASK, url: SYNC_URL, tab: { id: 5 } }))
+      .toEqual({ ok: false, error: "account_mismatch" });
+    const state = await browser().storage.local.get(null) as any;
+    expect(state.account.id).toBe(ACCOUNT_ID);
+    expect(state.pendingScans).toHaveProperty("linkedin_extension");
+    expect(state.handoffBlockedAt).toBeTypeOf("number");
+    expect(state.syncTabIds).toEqual({});
+    expect(remove).toHaveBeenCalledWith(5);
+  });
+
+  it("still switches accounts when the person pairs from Connectors", async () => {
+    await browser().storage.local.set({ account, noticedOrigin: ASK, pendingScans: pendingScan(), syncTabIds: { linkedin_extension: 5 } });
+    const other = { id: "6f1c2b3a-0000-4000-8000-0000000000ff", displayName: "Someone Else" };
+    expect(await send({ type: "pair", recipe, recipes: [recipe], account: other }, page(ASK, 42))).toEqual({ ok: true });
+    expect(((await browser().storage.local.get(null)) as any).account.id).toBe(other.id);
+  });
+
+  it("forgets a sync tab the person closed (review P2)", async () => {
+    await browser().storage.local.set({ account, noticedOrigin: ASK, syncTabIds: { linkedin_extension: 5, x: 6 }, syncTabId: 5, connectorsTab: { id: 6, seenAt: Date.now() } });
+    browser().tabs.onRemoved.dispatch(5, {});
+    await settle();
+    let state = await browser().storage.local.get(null) as any;
+    expect(state.syncTabIds).toEqual({ x: 6 });
+    expect(state.syncTabId).toBeNull();
+    browser().tabs.onRemoved.dispatch(6, {});
+    await settle();
+    state = await browser().storage.local.get(null);
+    expect(state.syncTabIds).toEqual({});
+    expect(state.connectorsTab).toBeNull();
+  });
+
+  it("forgets every tab id when the browser starts, since Chrome reuses them (review P2)", async () => {
+    await browser().storage.local.set({ account, noticedOrigin: ASK, syncTabIds: { linkedin_extension: 5 }, syncTabId: 5, connectorsTab: { id: 6, seenAt: Date.now() } });
+    browser().runtime.onStartup.dispatch();
+    await settle();
+    const state = await browser().storage.local.get(null) as any;
+    expect(state.syncTabIds).toEqual({});
+    expect(state.syncTabId).toBeNull();
+    expect(state.connectorsTab).toBeNull();
+  });
+
+  it("a signed-in page reopens only a sync that waited on sign-in (review P3)", async () => {
+    await browser().storage.local.set({ account, noticedOrigin: ASK, pendingScans: pendingScan(), syncTabIds: { linkedin_extension: 5 } });
+    vi.spyOn(browser().tabs, "get").mockRejectedValue(new Error("No tab with id: 5"));
+    const create = vi.spyOn(browser().tabs, "create");
+    await send({ type: "sessionAvailable", accountId: ACCOUNT_ID });
+    await settle();
+    expect(create).not.toHaveBeenCalled();
+  });
+
   it("tries a blocked handoff again after a day", async () => {
     const blockedAt = Date.now() - HANDOFF_BLOCK_MS - 1;
     await browser().storage.local.set({ account, noticedOrigin: ASK, pendingScans: pendingScan(), handoffBlockedAt: blockedAt });

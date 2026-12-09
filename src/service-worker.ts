@@ -164,11 +164,6 @@ export async function migrateAccountOrigin(): Promise<void> {
 /** Where people manage the extension's accounts: noticed's Connectors page. */
 export const CONNECT_PATH = "/connectors";
 /**
- * Connectors polls the extension's status every few seconds (once a minute in
- * a background tab), so a tab that asked recently is still on Connectors.
- */
-const CONNECTORS_TAB_FRESH_MS = 2 * 60 * 1000;
-/**
  * The networks the extension reads. LinkedIn and X are granted at install
  * (users can still withhold either); the toolbar click asks again for any
  * access the user withheld.
@@ -188,7 +183,9 @@ export async function openConnectionPage(): Promise<void> {
   const { noticedOrigin, connectorsTab } = await getState();
   const origin = isAccountOrigin(noticedOrigin) ? noticedOrigin : ACCOUNT_ORIGIN;
   await access;
-  if (connectorsTab && Date.now() - connectorsTab.seenAt < CONNECTORS_TAB_FRESH_MS) {
+  // The remembered tab is forgotten when it closes or navigates (tabs.onRemoved,
+  // tabs.onUpdated), and Connectors registers itself again when it loads.
+  if (connectorsTab) {
     const open = await chrome.tabs.get(connectorsTab.id).catch(() => null);
     if (open?.id !== undefined) {
       await chrome.tabs.update(open.id, { active: true });
@@ -1844,7 +1841,7 @@ async function handleExternal(
         return;
       }
       const { recipe, recipes } = parsed;
-      const oldTabIds = await withAccountStateMutation(async () => {
+      const paired = await withAccountStateMutation(async (): Promise<{ refused: number } | { tabs: Set<number> }> => {
         const prior = await getState();
         // During a mixed-version rollout an older noticed instance may omit id.
         // Preserve account-bound data only when id or normalized email proves
@@ -1852,6 +1849,24 @@ async function handleExternal(
         const accountChanged = prior.account != null
           ? !accountsMatch(prior.account, message.account)
           : hasAccountBoundState(prior);
+        // The hidden sync tab the extension opened landed in another noticed
+        // account. 1.5.x checked the session before opening it; 1.6.0 cannot,
+        // so it refuses the switch here and waits, as for a signed-out tab.
+        // Switching accounts stays a choice made on Connectors or Setup.
+        const fromSyncTab = tabId != null
+          && (prior.syncTabId === tabId || Object.values(prior.syncTabIds ?? {}).includes(tabId));
+        if (accountChanged && prior.account != null && fromSyncTab) {
+          const syncTabIds = Object.fromEntries(
+            Object.entries(prior.syncTabIds ?? {}).filter(([, id]) => id !== tabId),
+          );
+          await setState({
+            handoffBlockedAt: Date.now(),
+            needs: "noticed-signin",
+            syncTabIds,
+            ...(prior.syncTabId === tabId ? { syncTabId: null } : {}),
+          });
+          return { refused: tabId as number };
+        }
         const nextAccountKey = accountKey(message.account);
         const tabs = accountChanged
           ? new Set([
@@ -1902,9 +1917,14 @@ async function handleExternal(
               }
             : {}),
         });
-        return tabs;
+        return { tabs };
       });
-      for (const tabId of oldTabIds) {
+      if ("refused" in paired) {
+        await chrome.tabs.remove(paired.refused).catch(() => undefined);
+        sendResponse({ ok: false, error: "account_mismatch" });
+        return;
+      }
+      for (const tabId of paired.tabs) {
         try {
           await chrome.tabs.remove(tabId);
         } catch {
@@ -1940,7 +1960,11 @@ async function handleExternal(
         sendResponse({ ok: false, error: "account_mismatch" } satisfies SessionAvailableResponse);
         return;
       }
-      if (state.handoffBlockedAt != null) {
+      // Only a sync that waited on sign-in reopens here. Any other pending
+      // upload is retried by alarms, as before, so a page load never reopens a
+      // tab the person closed.
+      const wasBlocked = state.handoffBlockedAt != null;
+      if (wasBlocked) {
         await withAccountStateMutation(() => setState({ handoffBlockedAt: null }));
       }
       sendResponse({
@@ -1951,7 +1975,7 @@ async function handleExternal(
           .map((pending) => pending.source),
         needsRecipe: state.needsRecipe === true,
       } satisfies SessionAvailableResponse);
-      if (state.noticedOrigin) void openPendingHandoffs(state.noticedOrigin);
+      if (wasBlocked && state.noticedOrigin) void openPendingHandoffs(state.noticedOrigin);
       return;
     }
     case "getRelayWork": {
@@ -2184,6 +2208,32 @@ export function registerListeners(): void {
   // unconditionally would keep resetting its countdown. Only (re)arm when no
   // alarm exists yet, or when its cadence doesn't match the shipped
   // SCAN_CHECK_PERIOD_MINUTES (e.g. an older release's three-day alarm).
+  // Chrome hides noticed tab URLs from the extension, so its tabs are tracked
+  // by id. Ids are reused across browser sessions and after a tab closes, so
+  // a closed tab is forgotten at once and every id is forgotten at startup.
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    void withAccountStateMutation(async () => {
+      const { syncTabIds, syncTabId, connectorsTab } = await getState();
+      const remaining = Object.fromEntries(Object.entries(syncTabIds ?? {}).filter(([, id]) => id !== tabId));
+      const patch: Partial<State> = {};
+      if (Object.keys(remaining).length !== Object.keys(syncTabIds ?? {}).length) patch.syncTabIds = remaining;
+      if (syncTabId === tabId) patch.syncTabId = null;
+      if (connectorsTab?.id === tabId) patch.connectorsTab = null;
+      if (Object.keys(patch).length > 0) await setState(patch);
+    }).catch(() => undefined);
+  });
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+    if (changeInfo?.status !== "loading") return;
+    void withAccountStateMutation(async () => {
+      const { connectorsTab } = await getState();
+      if (connectorsTab?.id === tabId) await setState({ connectorsTab: null });
+    }).catch(() => undefined);
+  });
+  chrome.runtime.onStartup.addListener(() => {
+    void withAccountStateMutation(() => setState({ syncTabIds: {}, syncTabId: null, connectorsTab: null }))
+      .catch(() => undefined);
+  });
+
   chrome.runtime.onInstalled.addListener(() => {
     void (async () => {
       await recoverObsoleteHistory();
@@ -2351,7 +2401,7 @@ export function registerListeners(): void {
 
   // An update from 1.5.x stored noticed.so; sync tabs open on asknoticed.com.
   // Independent of scan recovery above, which can return early. A failure here
-  // is retried by the next pair, sessionAvailable or handoff alarm.
+  // is retried by the next pair or the next service-worker start.
   void (async () => {
     await migrateAccountOrigin();
     const { noticedOrigin } = await getState();

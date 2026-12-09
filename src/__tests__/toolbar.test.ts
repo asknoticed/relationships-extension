@@ -40,12 +40,29 @@ describe("toolbar button", () => {
     expect(create).not.toHaveBeenCalled();
   });
 
-  it("opens a new connection page when the remembered tab has not asked for status recently", async () => {
+  it("focuses the Connectors tab even after it sat in the background, since hidden tabs stop polling", async () => {
     const chrome = getChrome();
-    await chrome.storage.local.set({ connectorsTab: { id: 4, seenAt: Date.now() - 10 * 60_000 } });
+    await chrome.storage.local.set({ connectorsTab: { id: 4, seenAt: Date.now() - 60 * 60_000 } });
+    vi.spyOn(chrome.tabs, "get").mockResolvedValue({ id: 4, windowId: 2 } as { id: number });
+    const update = vi.spyOn(chrome.tabs, "update");
+    const create = vi.spyOn(chrome.tabs, "create");
+    sw.registerListeners();
+    chrome.action.onClicked.dispatch({ id: 9 });
+    await settle();
+    expect(update).toHaveBeenCalledWith(4, { active: true });
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it("opens a new connection page once the remembered tab navigated somewhere else", async () => {
+    const chrome = getChrome();
+    await chrome.storage.local.set({ connectorsTab: { id: 4, seenAt: Date.now() } });
     vi.spyOn(chrome.tabs, "get").mockResolvedValue({ id: 4, windowId: 2 } as { id: number });
     const create = vi.spyOn(chrome.tabs, "create");
     sw.registerListeners();
+    // Chrome reports the load but not the URL; Connectors re-registers itself
+    // when it loads again, so any navigation forgets the tab.
+    chrome.tabs.onUpdated.dispatch(4, { status: "loading" }, { id: 4 });
+    await settle();
     chrome.action.onClicked.dispatch({ id: 9 });
     await settle();
     expect(create).toHaveBeenCalledWith({ url: "https://asknoticed.com/connectors" });
