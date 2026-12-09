@@ -197,6 +197,23 @@ export async function openConnectionPage(): Promise<void> {
   if (tab?.id != null) await setState({ connectorsTab: { id: tab.id, seenAt: Date.now() } });
 }
 
+/** Pages whose tab the toolbar button focuses. */
+const CONNECTORS_PATHS = new Set([CONNECT_PATH, "/setup/connectors"]);
+
+/**
+ * The sender page's path. Chrome reports a messaging page's URL without any
+ * host permission, which tab ids alone cannot replace: Chrome reissues ids
+ * when it restores a tab after a restart.
+ */
+function senderPath(sender: { url?: string }): string | null {
+  if (!sender.url) return null;
+  try {
+    return new URL(sender.url).pathname.replace(/\/+$/, "") || "/";
+  } catch {
+    return null;
+  }
+}
+
 function senderOrigin(sender: { origin?: string; url?: string }): string | null {
   if (sender.origin) return sender.origin;
   if (sender.url) {
@@ -1792,6 +1809,7 @@ async function handleExternal(
   origin: string,
   sendResponse: (response?: unknown) => void,
   tabId?: number,
+  path: string | null = null,
 ): Promise<void> {
   switch (message.type) {
     case "ping":
@@ -1841,7 +1859,7 @@ async function handleExternal(
         return;
       }
       const { recipe, recipes } = parsed;
-      const paired = await withAccountStateMutation(async (): Promise<{ refused: number } | { tabs: Set<number> }> => {
+      const paired = await withAccountStateMutation(async (): Promise<{ refused: number | null } | { tabs: Set<number> }> => {
         const prior = await getState();
         // During a mixed-version rollout an older noticed instance may omit id.
         // Preserve account-bound data only when id or normalized email proves
@@ -1853,8 +1871,8 @@ async function handleExternal(
         // account. 1.5.x checked the session before opening it; 1.6.0 cannot,
         // so it refuses the switch here and waits, as for a signed-out tab.
         // Switching accounts stays a choice made on Connectors or Setup.
-        const fromSyncTab = tabId != null
-          && (prior.syncTabId === tabId || Object.values(prior.syncTabIds ?? {}).includes(tabId));
+        const fromSyncTab = path === SYNC_PATH || (tabId != null
+          && (prior.syncTabId === tabId || Object.values(prior.syncTabIds ?? {}).includes(tabId)));
         if (accountChanged && prior.account != null && fromSyncTab) {
           const syncTabIds = Object.fromEntries(
             Object.entries(prior.syncTabIds ?? {}).filter(([, id]) => id !== tabId),
@@ -1865,7 +1883,7 @@ async function handleExternal(
             syncTabIds,
             ...(prior.syncTabId === tabId ? { syncTabId: null } : {}),
           });
-          return { refused: tabId as number };
+          return { refused: tabId ?? null };
         }
         const nextAccountKey = accountKey(message.account);
         const tabs = accountChanged
@@ -1920,7 +1938,7 @@ async function handleExternal(
         return { tabs };
       });
       if ("refused" in paired) {
-        await chrome.tabs.remove(paired.refused).catch(() => undefined);
+        if (paired.refused != null) await chrome.tabs.remove(paired.refused).catch(() => undefined);
         sendResponse({ ok: false, error: "account_mismatch" });
         return;
       }
@@ -1946,8 +1964,9 @@ async function handleExternal(
     }
     case "getOnboardingStatus": {
       // Connectors (and Setup) poll this, so the asking tab is the one the
-      // toolbar button should focus. Never a sync tab, which closes itself.
-      if (tabId != null) {
+      // toolbar button should focus. Never a sync tab, which closes itself, or
+      // another page that polls status. Without a sender URL, the tab id rules.
+      if (tabId != null && (path == null || CONNECTORS_PATHS.has(path))) {
         const { syncTabIds, syncTabId } = await getState();
         const isSyncTab = syncTabId === tabId || Object.values(syncTabIds ?? {}).includes(tabId);
         if (!isSyncTab) await setState({ connectorsTab: { id: tabId, seenAt: Date.now() } });
@@ -2019,7 +2038,8 @@ async function handleExternal(
       // The hidden sync tab could not upload (signed out everywhere, or a
       // different account). Close it and wait for a session signal rather than
       // reopening hidden tabs in a loop.
-      if (!HANDOFF_BLOCKED_REASONS.includes(message.reason)) {
+      const fromSyncPage = path === SYNC_PATH || (path == null && tabId != null);
+      if (!HANDOFF_BLOCKED_REASONS.includes(message.reason) || !fromSyncPage) {
         sendResponse({ ok: false });
         return;
       }
@@ -2032,7 +2052,7 @@ async function handleExternal(
           if (tabIds[alias] != null) tabs.add(tabIds[alias]!);
           delete tabIds[alias];
         }
-        if (tabId != null && (Object.values(state.syncTabIds ?? {}).includes(tabId) || state.syncTabId === tabId)) {
+        if (tabId != null && (path === SYNC_PATH || Object.values(state.syncTabIds ?? {}).includes(tabId) || state.syncTabId === tabId)) {
           tabs.add(tabId);
           for (const [key, id] of Object.entries(tabIds)) if (id === tabId) delete tabIds[key];
         }
@@ -2242,7 +2262,13 @@ export function registerListeners(): void {
     const origin = accountOriginForSender(senderOrigin(sender));
     if (!origin) return;
     const tabId = (sender as { tab?: { id?: number } }).tab?.id;
-    void handleExternal(message as ExternalMessage, origin, sendResponse, typeof tabId === "number" ? tabId : undefined);
+    void handleExternal(
+      message as ExternalMessage,
+      origin,
+      sendResponse,
+      typeof tabId === "number" ? tabId : undefined,
+      senderPath(sender as { url?: string }),
+    );
     return true;
   });
 

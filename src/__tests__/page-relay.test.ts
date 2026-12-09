@@ -242,6 +242,39 @@ describe("sync tabs", () => {
     expect(((await browser().storage.local.get(null)) as any).account.id).toBe(other.id);
   });
 
+  it("refuses an account switch from a /x/sync page it no longer tracks, such as one Chrome restored", async () => {
+    await browser().storage.local.set({ account, noticedOrigin: ASK, pendingScans: pendingScan(), syncTabIds: {} });
+    const other = { id: "6f1c2b3a-0000-4000-8000-0000000000ff", displayName: "Someone Else" };
+    expect(await send({ type: "pair", recipe, recipes: [recipe], account: other }, { origin: ASK, url: SYNC_URL, tab: { id: 77 } }))
+      .toEqual({ ok: false, error: "account_mismatch" });
+    const state = await browser().storage.local.get(null) as any;
+    expect(state.account.id).toBe(ACCOUNT_ID);
+    expect(state.pendingScans).toHaveProperty("linkedin_extension");
+  });
+
+  it("lets only Connectors and Setup claim the toolbar's tab slot", async () => {
+    await browser().storage.local.set({ account, noticedOrigin: ASK, connectorsTab: { id: 42, seenAt: 1 } });
+    await send({ type: "getOnboardingStatus" }, { origin: ASK, url: `${ASK}/integrations`, tab: { id: 50 } });
+    expect(((await browser().storage.local.get(null)) as any).connectorsTab.id).toBe(42);
+    await send({ type: "getOnboardingStatus" }, { origin: ASK, url: `${ASK}/setup/connectors`, tab: { id: 51 } });
+    expect(((await browser().storage.local.get(null)) as any).connectorsTab.id).toBe(51);
+  });
+
+  it("closes a blocked /x/sync tab it no longer tracks", async () => {
+    await browser().storage.local.set({ account, noticedOrigin: ASK, pendingScans: pendingScan(), syncTabIds: {} });
+    const remove = vi.spyOn(browser().tabs, "remove");
+    expect(await send({ type: "handoffBlocked", source: "linkedin_extension", reason: "signed_out" }, { origin: ASK, url: SYNC_URL, tab: { id: 77 } }))
+      .toEqual({ ok: true });
+    expect(remove).toHaveBeenCalledWith(77);
+  });
+
+  it("accepts a blocked-handoff report only from a sync page", async () => {
+    await browser().storage.local.set({ account, noticedOrigin: ASK, pendingScans: pendingScan() });
+    expect(await send({ type: "handoffBlocked", source: "linkedin_extension", reason: "signed_out" }, page(ASK, 42)))
+      .toEqual({ ok: false });
+    expect(((await browser().storage.local.get(null)) as any).handoffBlockedAt ?? null).toBeNull();
+  });
+
   it("listens to no tab events, so ordinary browsing never wakes it", async () => {
     const added = vi.spyOn(browser().tabs.onUpdated, "addListener");
     const removed = vi.spyOn(browser().tabs.onRemoved, "addListener");
@@ -415,7 +448,7 @@ describe("no noticed requests", () => {
     await send({ type: "getOnboardingStatus" });
     await send({ type: "sessionAvailable", accountId: ACCOUNT_ID });
     await send({ type: "getRelayWork", accountId: ACCOUNT_ID });
-    await send({ type: "handoffBlocked", source: "linkedin_extension", reason: "signed_out" });
+    await send({ type: "handoffBlocked", source: "linkedin_extension", reason: "signed_out" }, { origin: ASK, url: SYNC_URL, tab: { id: 5 } });
     browser().runtime.onMessage.dispatch({ type: "getStatus" }, {}, () => {});
     browser().runtime.onMessage.dispatch({ type: "getSyncHistory" }, {}, () => {});
     browser().runtime.onInstalled.dispatch({ reason: "update", previousVersion: "1.5.0" });
