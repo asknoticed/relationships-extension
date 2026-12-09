@@ -199,3 +199,31 @@ describe("live connections contract (C1)", () => {
     expect(out[0].pictureUrl).toBe("https://media.example/dms/image/x/photo_400seg");
   });
 });
+
+describe("applyFieldMap X profile extras", () => {
+  const fieldMap = { elementsPath: "users", firstName: "name", lastName: "", profileUrl: "screen_name", headline: "description", externalId: "id_str" };
+  const userFieldMap = {
+    accountId: "id_str", handle: "screen_name", name: "name", description: "description",
+    location: "location", profileImageUrl: "profile_image_url_https", followersCount: "followers_count",
+    followingCount: "friends_count", statusesCount: "statuses_count", isVerified: "verified", createdAt: "created_at",
+  };
+  const page = { users: [{
+    id_str: "42", screen_name: "ada", name: "Ada", description: "Analyst", location: "London",
+    profile_image_url_https: "https://pbs.twimg.com/p.jpg", followers_count: 10, friends_count: 2,
+    statuses_count: 7, verified: true, created_at: "Wed Oct 10 20:19:24 +0000 2018",
+  }] };
+
+  it("keeps the profile fields the connection row does not already carry, and the bio exactly as X sent it", () => {
+    const [row] = applyFieldMap(page, fieldMap, userFieldMap);
+    expect(row).toMatchObject({ profileUrl: "ada", firstName: "Ada", headline: "Analyst", externalId: "42" });
+    expect(row!.xProfile).toEqual({
+      description: "Analyst", location: "London", profileImageUrl: "https://pbs.twimg.com/p.jpg", followersCount: 10,
+      followingCount: 2, statusesCount: 7, isVerified: true, createdAt: "2018-10-10T20:19:24.000Z",
+    });
+  });
+
+  it("adds nothing when the recipe has no X profile map", () => {
+    const [row] = applyFieldMap(page, fieldMap);
+    expect(row).not.toHaveProperty("xProfile");
+  });
+});

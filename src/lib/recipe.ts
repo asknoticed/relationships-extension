@@ -1,3 +1,5 @@
+import { extractXUser, xProfileExtras, type XProfileExtras, type XUserFieldMap } from "./x-profile";
+
 export type ScanConnection = {
   profileUrl: string;
   firstName: string | null;
@@ -9,6 +11,8 @@ export type ScanConnection = {
   externalId?: string | null;
   /** LinkedIn photo frame (HIRING, OPEN_TO_WORK); null for none. Present only when the recipe reads frames. */
   frameType?: string | null;
+  /** X public profile fields beyond name/handle/bio. Present only when the recipe maps them. */
+  xProfile?: XProfileExtras;
 };
 
 export type FieldMap = {
@@ -192,7 +196,11 @@ export function applyMessageFieldMap(
   return out;
 }
 
-export function applyFieldMap(page: unknown, fieldMap: FieldMap): ScanConnection[] {
+export function applyFieldMap(
+  page: unknown,
+  fieldMap: FieldMap,
+  xUserFieldMap?: XUserFieldMap,
+): ScanConnection[] {
   const elements = getByPath(page, fieldMap.elementsPath);
   if (!Array.isArray(elements)) return [];
 
@@ -218,7 +226,14 @@ export function applyFieldMap(page: unknown, fieldMap: FieldMap): ScanConnection
       ...(fieldMap.frameType
         ? { frameType: toStringOrNull(getByPath(element, fieldMap.frameType)) }
         : {}),
+      ...xExtras(element, xUserFieldMap),
     });
   }
   return out;
+}
+
+function xExtras(element: unknown, map: XUserFieldMap | undefined): { xProfile?: XProfileExtras } {
+  if (!map) return {};
+  const profile = extractXUser(element, map);
+  return profile ? { xProfile: xProfileExtras(profile) } : {};
 }

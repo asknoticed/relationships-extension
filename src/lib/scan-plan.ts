@@ -7,17 +7,23 @@
 import type { ScanConnection, ScanMessage } from "./recipe";
 import type { XTweetEdgeRow } from "./message-extract";
 import type { ScanRecipe } from "./storage";
+import { mergeXProfiles, type XProfile } from "./x-profile";
 
 /**
  * Best-effort side-pass outputs threaded into the final payload (NT-63):
  * the owner's own profile JSON (LinkedIn) and the owner's tweet edge rows (X).
  * Both are optional — a failed side-pass never blocks the connections import.
  */
+/** Most profiles one X upload carries; the rest fall back to noticed's lookup. */
+export const MAX_X_PROFILES = 20_000;
+
 export type ScanExtras = {
   ownerAccount?: { memberId: string; username: string };
   messageHistory?: { version: 1; complete: true };
   ownerProfile?: Record<string, unknown>;
   tweetEdges?: XTweetEdgeRow[];
+  /** X public profiles seen outside the follow lists (DM counterparts). */
+  xProfiles?: XProfile[];
 };
 
 /** One step of a scan: a connection list to walk, or the messages pass. */
@@ -111,9 +117,34 @@ export function assembleScanPayload(
     // server maps them into interaction signal. Always present (empty by default)
     // so the ingest shape is stable.
     const mentions = extras.tweetEdges ?? [];
+    // Public profiles for mutuals (from the follow lists) and DM counterparts,
+    // so noticed can show names, bios and locations without a paid lookup.
+    // Follow-list rows carry the extra fields only under a recipe that maps
+    // them; without it a row is a partial profile, so it is not sent.
+    const fromFollows = recipe.xUserFieldMap ? connections : [];
+    const merged = mergeXProfiles([
+      fromFollows.flatMap((c) => {
+        const accountId = c.externalId ?? "";
+        if (!/^\d+$/.test(accountId)) return [];
+        const profile: XProfile = { accountId };
+        if (c.profileUrl) profile.handle = c.profileUrl;
+        if (c.firstName) profile.name = c.firstName;
+        if (c.headline) profile.description = c.headline;
+        return [{ ...profile, ...c.xProfile }];
+      }),
+      extras.xProfiles ?? [],
+    ]);
+    // Bounded so a very large follow graph cannot push the upload past its
+    // limit; DM counterparts go first.
+    const dmIds = new Set((extras.xProfiles ?? []).map((p) => p.accountId));
+    const profiles = [
+      ...merged.filter((p) => dmIds.has(p.accountId)),
+      ...merged.filter((p) => !dmIds.has(p.accountId)),
+    ].slice(0, MAX_X_PROFILES);
     return {
       ingestPath,
       payload: { source, mutuals, messages: msgs, mentions, ownerAccountId: selfId,
+        ...(profiles.length > 0 ? { profiles } : {}),
         ...(extras.messageHistory ? { messageHistory: extras.messageHistory } : {}),
       },
       count: mutuals.length + msgs.length,

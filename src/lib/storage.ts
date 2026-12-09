@@ -1,5 +1,6 @@
 import type { XHistoryConfig, XHistoryCheckpoint } from "./x-message-history";
 import type { ScanConnection, ScanMessage } from "./recipe";
+import type { XProfile, XUserFieldMap } from "./x-profile";
 import type { AnyMessageFieldMap, MessageEventsConfig, TweetEdgesFieldMap } from "./message-extract";
 
 /** A "messages" pass appended after the connection pass(es). Metadata only. */
@@ -61,6 +62,8 @@ export type ScanRecipe = {
     /** LinkedIn photo frame path (`profilePicture.frameType`). */
     frameType?: string;
   };
+  /** X: paths to each user's public profile fields, read from the follow lists. */
+  xUserFieldMap?: XUserFieldMap;
   /** Two+ lists to scan and INTERSECT into connections (X mutual follows). When
    *  present, these REPLACE the single top-level list. */
   connectionLists?: Array<{ listPathTemplate: string; cursorPath?: string }>;
@@ -194,7 +197,7 @@ export type State = {
   /** Items accumulated so far for the CURRENT phase. */
   scanItems?: unknown[] | null;
   /** Completed-phase outputs: one ScanConnection[] per connection list + messages. */
-  scanPhaseResults?: { connLists: ScanConnection[][]; messages: ScanMessage[]; messageHistory?: { version: 1; complete: true } } | null;
+  scanPhaseResults?: { connLists: ScanConnection[][]; messages: ScanMessage[]; messageHistory?: { version: 1; complete: true }; xProfiles?: XProfile[] } | null;
   /** The owner's own id resolved for the messages pass (direction). */
   scanSelfId?: string | null;
   scanSourceSessionHash?: string | null;

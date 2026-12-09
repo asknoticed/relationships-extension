@@ -2994,6 +2994,33 @@ describe("X history handoff", () => {
     expect((await chrome.storage.local.get(null)).lastScanAt).toBeTypeOf("number");
   });
 
+  it("sends DM counterparts' public profiles with the finished scan", async () => {
+    const chrome = await prepareHistory();
+    const r = completeHistoryRecipe();
+    const withUsers = { ...r, messages: { ...r.messages, xHistory: { ...r.messages.xHistory,
+      userFieldMap: { accountId: "id_str", handle: "screen_name", name: "name", location: "location" } } } };
+    await chrome.storage.local.set({ recipe: withUsers, recipes: { x: withUsers } });
+    vi.spyOn(chrome.permissions, "contains").mockResolvedValue(true);
+    const pages: Record<string, unknown> = {
+      "/initial": { data: { get_initial_chat_page: { items: [], inboxCursor: { __typename: "XChatGetInboxPageEndCursor" } } } },
+      "/requests": { data: { get_message_requests_page: { message_request_items: [], cursor: { __typename: "XChatGetMessageRequestsPageEndCursor", pull_finished: true } } } },
+      "/legacy": { inbox_initial_state: { conversations: {}, inbox_timelines: { trusted: { status: "AT_END" }, untrusted: { status: "AT_END" } },
+        users: { "20": { id_str: "20", screen_name: "bea", name: "Bea", location: "Porto" } },
+        entries: [{ message: { id: "101", conversation_id: "10-20", message_data: { id: "101", sender_id: "20", time: "1787304720000" } } }] } },
+    };
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const path = new URL(String(input)).pathname;
+      if (!pages[path]) throw new Error(`Unexpected ${path}`);
+      return { ok: true, json: async () => pages[path] } as Response;
+    });
+    for (let i = 0; i < 10 && !(await chrome.storage.local.get(null) as any).pendingScans?.x; i++) {
+      await sw.continueScan({ fetchImpl });
+    }
+    const state = await chrome.storage.local.get(null) as any;
+    expect(state.pendingScans.x.payload.profiles).toEqual([{ accountId: "20", handle: "bea", name: "Bea", location: "Porto" }]);
+    expect(state.pendingScans.x.payload.messages).toHaveLength(1);
+  });
+
   it("a malformed fresh history response persists retry guidance without an update diagnosis", async () => {
     const chrome = await prepareHistory();
     vi.spyOn(chrome.permissions, "contains").mockResolvedValue(true);

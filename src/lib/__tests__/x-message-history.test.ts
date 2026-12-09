@@ -163,3 +163,37 @@ it("accepts the live inbox end cursor, which has a snapshot id and no pull_finis
   }) });
   expect(result.complete).toBe(true);
 });
+
+describe("X DM counterpart profiles", () => {
+  const userFieldMap = { accountId: "id_str", handle: "screen_name", name: "name", location: "location" };
+  const users = {
+    "10": { id_str: "10", screen_name: "owner", name: "Owner" },
+    "20": { id_str: "20", screen_name: "bea", name: "Bea", location: "Porto" },
+    "30": { id_str: "30", screen_name: "lurker", name: "Not a counterpart" },
+  };
+  const pages = {
+    "/initial": { data: { get_initial_chat_page: { items: [], inboxCursor: end } } },
+    "/requests": requests,
+    "/legacy": { inbox_initial_state: { ...legacyEnd.inbox_initial_state, users,
+      entries: [{ message: { id: "101", conversation_id: "10-20", message_data: { sender_id: "20", time: "1787304720000" } } }] } },
+  };
+
+  it("returns the public profile of each DM counterpart from the inbox users map", async () => {
+    const result = await scanXMessageHistory({ ...base, config: { ...config, userFieldMap }, fetchJson: transport(pages) });
+    expect(result.complete).toBe(true);
+    expect(result.profiles).toEqual([{ accountId: "20", handle: "bea", name: "Bea", location: "Porto" }]);
+  });
+
+  it("returns no profiles when the recipe has no user map", async () => {
+    const result = await scanXMessageHistory({ ...base, fetchJson: transport(pages) });
+    expect(result.profiles).toEqual([]);
+  });
+
+  it("keeps collected profiles in the checkpoint, never the owner's", async () => {
+    const checkpoints: XHistoryCheckpoint[] = [];
+    await scanXMessageHistory({ ...base, config: { ...config, userFieldMap }, fetchJson: transport(pages), onPage: async (c) => { checkpoints.push(c); } });
+    expect(checkpoints.at(-1)!.profiles?.["20"]).toMatchObject({ name: "Bea" });
+    expect(checkpoints.at(-1)!.profiles).not.toHaveProperty("10");
+    expect(checkpoints.at(-1)!.profiles).not.toHaveProperty("30");
+  });
+});
