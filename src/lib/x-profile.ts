@@ -21,7 +21,7 @@ export type XUserFieldMap = {
   createdAt?: string;
 };
 
-/** The wire shape sent to noticed. Absent fields are unknown, never empty. */
+/** The wire shape sent to noticed. An absent field is unknown; an empty bio or location was cleared on X. */
 export type XProfile = {
   accountId: string;
   handle?: string;
@@ -46,6 +46,11 @@ function text(value: unknown, limit: number): string | undefined {
   if (typeof value !== "string") return undefined;
   const t = value.trim();
   return t ? t.slice(0, limit) : undefined;
+}
+
+/** Bio and location: an empty value is sent, so a cleared field clears in noticed. */
+function clearableText(value: unknown, limit: number): string | undefined {
+  return typeof value === "string" ? value.trim().slice(0, limit) : undefined;
 }
 
 function count(value: unknown): number | undefined {
@@ -77,8 +82,8 @@ export function extractXUser(user: unknown, map: XUserFieldMap): XProfile | null
   const fields: Omit<XProfile, "accountId"> = {
     handle: text(read(map.handle), TEXT_LIMITS.handle),
     name: text(read(map.name), TEXT_LIMITS.name),
-    description: text(read(map.description), TEXT_LIMITS.description),
-    location: text(read(map.location), TEXT_LIMITS.location),
+    description: clearableText(read(map.description), TEXT_LIMITS.description),
+    location: clearableText(read(map.location), TEXT_LIMITS.location),
     profileImageUrl: httpsUrl(read(map.profileImageUrl)),
     followersCount: count(read(map.followersCount)),
     followingCount: count(read(map.followingCount)),

@@ -56,7 +56,6 @@ describe("extractXUser", () => {
       {
         id_str: "42",
         name: "  ",
-        location: "",
         followers_count: -1,
         friends_count: "lots",
         verified: "yes",
@@ -66,6 +65,11 @@ describe("extractXUser", () => {
       map,
     );
     expect(out).toEqual({ accountId: "42" });
+  });
+
+  it("sends a bio or location the person cleared as empty, so noticed clears it too", () => {
+    expect(extractXUser({ id_str: "42", description: "", location: "  " }, map)).toEqual({ accountId: "42", description: "", location: "" });
+    expect(extractXUser({ id_str: "42" }, map)).toEqual({ accountId: "42" });
   });
 
   it("caps long text so one profile cannot bloat the scan", () => {
