@@ -2347,11 +2347,16 @@ export function registerListeners(): void {
     } else {
       armScanTick();
     }
-    // An update from 1.5.x stored noticed.so; sync tabs open on asknoticed.com.
+  })();
+
+  // An update from 1.5.x stored noticed.so; sync tabs open on asknoticed.com.
+  // Independent of scan recovery above, which can return early. A failure here
+  // is retried by the next pair, sessionAvailable or handoff alarm.
+  void (async () => {
     await migrateAccountOrigin();
     const { noticedOrigin } = await getState();
     if (noticedOrigin) await openPendingHandoffs(noticedOrigin);
-  })();
+  })().catch(() => undefined);
 }
 
 /** Test-only: force re-registration against the current `chrome` mock. */

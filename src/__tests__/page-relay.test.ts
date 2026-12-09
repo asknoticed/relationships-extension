@@ -112,6 +112,18 @@ describe("account origin", () => {
     expect((state.failedScanReports as any).linkedin_extension.origin).toBe(ASK);
   });
 
+  it("moves the origin even when it finds a stale scan with no source on update", async () => {
+    await browser().storage.local.set({
+      account,
+      noticedOrigin: "https://www.noticed.so",
+      scanInProgress: true,
+      scanStartedAt: Date.now() - 7 * 24 * 60 * 60 * 1000,
+    });
+    sw.registerListenersForTest();
+    await settle();
+    expect((await browser().storage.local.get(null)).noticedOrigin).toBe(ASK);
+  });
+
   it("opens the toolbar's Connectors page on asknoticed.com", async () => {
     const create = vi.spyOn(browser().tabs, "create");
     await browser().storage.local.set({ noticedOrigin: "https://www.noticed.so" });
