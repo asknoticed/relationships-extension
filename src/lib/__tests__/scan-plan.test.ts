@@ -215,6 +215,12 @@ describe("X profiles in the payload", () => {
     expect(out.count).toBe(1);
   });
 
+  it("sends a mutual's cleared bio as empty, so noticed clears it", () => {
+    const bob: ScanConnection = { ...conn("bob", "2"), firstName: "Bob", xProfile: { description: "", location: "" } };
+    const out = assembleScanPayload({ ...xRecipe, xUserFieldMap: { accountId: "id_str" } }, [[bob], [bob]], [], "owner-99", {});
+    expect(out.payload.profiles).toEqual([{ accountId: "2", handle: "bob", name: "Bob", description: "", location: "" }]);
+  });
+
   it("leaves profiles out of LinkedIn payloads", () => {
     const out = assembleScanPayload(liRecipe, [[conn("jane")]], [], "self", { xProfiles: [{ accountId: "7" }] });
     expect(out.payload).not.toHaveProperty("profiles");

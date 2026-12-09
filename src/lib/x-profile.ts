@@ -37,8 +37,12 @@ export type XProfile = {
   createdAt?: string;
 };
 
-/** Fields a connection row does not already carry (name, handle, bio, id do). */
-export type XProfileExtras = Omit<XProfile, "accountId" | "handle" | "name" | "description">;
+/**
+ * Fields a connection row does not already carry (name, handle, id do). The
+ * bio is kept: the row's headline drops an empty one, and a cleared bio must
+ * reach noticed as empty.
+ */
+export type XProfileExtras = Omit<XProfile, "accountId" | "handle" | "name">;
 
 const TEXT_LIMITS = { handle: 50, name: 200, description: 1_000, location: 200 } as const;
 
@@ -99,7 +103,7 @@ export function extractXUser(user: unknown, map: XUserFieldMap): XProfile | null
 }
 
 export function xProfileExtras(profile: XProfile): XProfileExtras {
-  const { accountId: _id, handle: _h, name: _n, description: _d, ...extras } = profile;
+  const { accountId: _id, handle: _h, name: _n, ...extras } = profile;
   return extras;
 }
 

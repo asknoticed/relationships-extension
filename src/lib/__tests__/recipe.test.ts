@@ -213,11 +213,11 @@ describe("applyFieldMap X profile extras", () => {
     statuses_count: 7, verified: true, created_at: "Wed Oct 10 20:19:24 +0000 2018",
   }] };
 
-  it("keeps the profile fields the connection row does not already carry", () => {
+  it("keeps the profile fields the connection row does not already carry, and the bio exactly as X sent it", () => {
     const [row] = applyFieldMap(page, fieldMap, userFieldMap);
     expect(row).toMatchObject({ profileUrl: "ada", firstName: "Ada", headline: "Analyst", externalId: "42" });
     expect(row!.xProfile).toEqual({
-      location: "London", profileImageUrl: "https://pbs.twimg.com/p.jpg", followersCount: 10,
+      description: "Analyst", location: "London", profileImageUrl: "https://pbs.twimg.com/p.jpg", followersCount: 10,
       followingCount: 2, statusesCount: 7, isVerified: true, createdAt: "2018-10-10T20:19:24.000Z",
     });
   });
