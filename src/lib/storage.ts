@@ -1,4 +1,4 @@
-import type { XHistoryConfig, XHistoryCheckpoint } from "./x-message-history";
+import type { XHistoryConfig, XHistoryCheckpoint, XHistoryBaseline } from "./x-message-history";
 import type { ScanConnection, ScanMessage } from "./recipe";
 import type { XProfile, XUserFieldMap } from "./x-profile";
 import type { AnyMessageFieldMap, MessageEventsConfig, TweetEdgesFieldMap } from "./message-extract";
@@ -178,6 +178,12 @@ export type State = {
    * summary list, so it stays bounded by the list size.
    */
   hadReplyByConversation?: Record<string, { at: number; had_reply: boolean }> | null;
+  /**
+   * The last complete X DM walk (metadata only) and its per-conversation marks,
+   * bound to the noticed account that produced it. The next X sync reads only
+   * pages newer than the marks and still uploads the full history.
+   */
+  xHistoryBaseline?: (XHistoryBaseline & { accountKey: string }) | null;
   needs: Needs;
   testMode?: boolean;
   // ── Checkpoint-and-resume scan state (MV3 resilience) ─────────────────────
@@ -260,6 +266,7 @@ const KEYS: (keyof State)[] = [
   "lastScanStartedAt",
   "lastScanAttemptBySource",
   "hadReplyByConversation",
+  "xHistoryBaseline",
   "needs",
   "testMode",
   "scanInProgress",
