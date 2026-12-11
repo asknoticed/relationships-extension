@@ -1,6 +1,6 @@
 {
   "name": "relationships-extension",
-  "version": "1.4.1",
+  "version": "1.6.2",
   "private": true,
   "type": "module",
   "description": "Import your own professional connections into your relationships app.",

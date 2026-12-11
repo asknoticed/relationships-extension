@@ -72,6 +72,15 @@ still works for older flows.
 pendingScan, lastScanAt, lastScanStartedAt, lastScanCount, needs, testMode). All other modules read/write
 through `getState`/`setState`.
 
+**Incremental X DM history (1.6.2).** A complete `scanXMessageHistory` walk returns a `baseline`: its
+metadata-only messages plus per-conversation high-water marks (Chat sequence ids, legacy entry ids, and a
+legacy-timeline mark that never passes the walk's start). The service worker stores it as `xHistoryBaseline`,
+bound to the noticed account (cleared when another account pairs). The next walk still lists the inbox and
+requests, but pages each conversation only back to its mark, and returns baseline + new messages, so the
+upload stays a full `messageHistory: { version: 1, complete: true }` history. noticed's ingest is idempotent
+per message and only upgrades `had_reply`/`request_status` on resend, which is why the full set is still sent.
+A baseline older than 30 days, or for another X account, is ignored and everything is read again.
+
 **No popup (NT-300).** Status, retry and setup live on noticed's `/connectors` page, which polls
 `getOnboardingStatus` and sends `retrySync`; the toolbar button opens it.
 

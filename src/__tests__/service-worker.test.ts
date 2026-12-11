@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChromeMock } from "../../test/mocks/chrome";
 import { RECIPE_PATH } from "../lib/recipe-source";
 import * as sw from "../service-worker";
+import { chatEvent } from "../lib/__tests__/fixtures/x-chat";
 
 // The chrome mock is installed per-test by test/setup.ts (globalThis.chrome).
 function getChrome(): ChromeMock {
@@ -844,6 +845,7 @@ describe("service worker", () => {
       lastScanCount: 1,
       lastScanBySource: { linkedin_extension: { at: Date.now(), count: 1 } },
       hadReplyByConversation: { conversation: { at: Date.now(), had_reply: true } },
+      xHistoryBaseline: { version: 1, ownerId: "10", completedAt: Date.now(), messages: {}, modern: {}, legacy: {}, inboxStatus: {}, accountKey: "id:acct-1" },
       needs: "noticed-signin",
     });
 
@@ -868,6 +870,7 @@ describe("service worker", () => {
     expect(stored.lastScanAt).toBeNull();
     expect(stored.lastScanCount).toBeNull();
     expect(stored.lastScanBySource).toEqual({});
+    expect(stored.xHistoryBaseline).toBeNull();
     expect(stored.hadReplyByConversation).toEqual({});
     expect(stored.needs).toBeNull();
   });
@@ -3019,6 +3022,51 @@ describe("X history handoff", () => {
     const state = await chrome.storage.local.get(null) as any;
     expect(state.pendingScans.x.payload.profiles).toEqual([{ accountId: "20", handle: "bea", name: "Bea", location: "Porto" }]);
     expect(state.pendingScans.x.payload.messages).toHaveLength(1);
+  });
+
+  it("a second X sync reads only DM pages newer than the last complete walk and uploads the full history", async () => {
+    const chrome = await prepareHistory();
+    vi.spyOn(chrome.permissions, "contains").mockResolvedValue(true);
+    const endCursor = { __typename: "XChatGetInboxPageEndCursor" };
+    const requests = { data: { get_message_requests_page: { message_request_items: [], cursor: { __typename: "XChatGetMessageRequestsPageEndCursor", pull_finished: true } } } };
+    const legacy = { inbox_initial_state: { entries: [], conversations: {}, inbox_timelines: { trusted: { status: "AT_END" }, untrusted: { status: "AT_END" } } } };
+    const item = (events: string[]) => ({ conversation_detail: { conversation_id: "10:20" }, latest_message_events: events,
+      latest_conversation_key_change_events: [], has_more: true, is_deleted_by_viewer: false });
+    async function sync(pages: Record<string, unknown>) {
+      const seen: string[] = [];
+      const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+        const path = new URL(String(input)).pathname;
+        seen.push(path);
+        if (!pages[path]) throw new Error(`Unexpected ${path}`);
+        return { ok: true, json: async () => pages[path] } as Response;
+      });
+      for (let i = 0; i < 20 && !(await chrome.storage.local.get(null) as any).pendingScans?.x; i++) {
+        await sw.continueScan({ fetchImpl });
+      }
+      return { seen, state: await chrome.storage.local.get(null) as any };
+    }
+
+    const first = await sync({
+      "/initial": { data: { get_initial_chat_page: { items: [item([chatEvent({ sequence: "100" })])], inboxCursor: endCursor } } },
+      "/requests": requests, "/legacy": legacy,
+      "/conversation": { data: { get_conversation_page: { encoded_message_events: [chatEvent({ sequence: "99", sender: "20" })], has_more: false } } },
+    });
+    expect(first.seen).toContain("/conversation");
+    expect(first.state.pendingScans.x.payload.messages).toHaveLength(2);
+    expect(first.state.xHistoryBaseline).toMatchObject({ accountKey: "id:acct-1", ownerId: "10", modern: { "10-20": "100" } });
+
+    // The upload is confirmed and the next sync starts.
+    await chrome.storage.local.set({ pendingScans: {},
+      ...inProgress({ scanSource: "x", scanAccountId: "id:acct-1", scanPhaseIndex: 1, scanSelfId: "10", scanPhaseResults: { connLists: [[]], messages: [] } }) });
+    const second = await sync({
+      "/initial": { data: { get_initial_chat_page: { items: [item([chatEvent({ sequence: "101", sender: "20" }), chatEvent({ sequence: "100" })])], inboxCursor: endCursor } } },
+      "/requests": requests, "/legacy": legacy,
+    });
+    expect(second.seen).not.toContain("/conversation");
+    expect(second.state.pendingScans.x.payload).toMatchObject({ messageHistory: { version: 1, complete: true } });
+    expect(second.state.pendingScans.x.payload.messages.map((m: { messageId: string }) => m.messageId).sort())
+      .toEqual(["message-100", "message-101", "message-99"]);
+    expect(second.state.xHistoryBaseline.modern).toEqual({ "10-20": "101" });
   });
 
   it("a malformed fresh history response persists retry guidance without an update diagnosis", async () => {

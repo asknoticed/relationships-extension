@@ -26,7 +26,65 @@ export type XHistoryCheckpoint = {
   inboxStatus?: Record<string, "pending" | "inbox">;
   /** Public profiles seen in legacy `users` maps, by account id. Never the owner. */
   profiles?: Record<string, XProfile>;
+  /** When this walk began (ms). Feeds the next baseline's legacy timeline mark. */
+  startedAt?: number;
+  /**
+   * Marks from the last complete walk. Present only on an incremental walk:
+   * pages at or below a mark were read then, so the walk stops there.
+   */
+  prior?: XHistoryMarks & { inboxStatus: Record<string, "pending" | "inbox"> };
+  /** Newest ids read so far, starting from the prior marks. */
+  marks?: XHistoryMarks;
 };
+
+/** High-water marks: the newest event a complete walk saw. */
+type XHistoryMarks = {
+  /** Current Chat: latest sequence id per conversation (`a-b`). */
+  modern: Record<string, string>;
+  /** Legacy DMs: latest entry id per conversation (`a-b`). */
+  legacy: Record<string, string>;
+  /** Legacy inbox timelines: every entry at or below this id was seen. */
+  legacyTimeline?: string;
+};
+
+/**
+ * What a complete walk leaves for the next sync: its metadata-only messages and
+ * the marks to stop at. The next walk pages each conversation only back to its
+ * mark and still returns the full history (baseline plus new), so the upload
+ * stays a complete, idempotent history for noticed's ingest.
+ */
+export type XHistoryBaseline = XHistoryMarks & {
+  version: 1;
+  ownerId: string;
+  completedAt: number;
+  messages: Record<string, Observation>;
+  inboxStatus: Record<string, "pending" | "inbox">;
+};
+
+/** A baseline older than this is ignored and the whole history is read again. */
+export const X_HISTORY_FULL_REFRESH_MS = 30 * 24 * 60 * 60 * 1000;
+const X_EPOCH_MS = 1288834974657;
+/** Clock-skew allowance between X's id generators and the walk's start. */
+const LEGACY_TIMELINE_MARGIN_MS = 60 * 60 * 1000;
+
+function maxId(a: string | undefined, b: string | undefined): string | undefined {
+  if (!a || !/^\d+$/.test(a)) return b && /^\d+$/.test(b) ? b : undefined;
+  if (!b || !/^\d+$/.test(b)) return a;
+  return BigInt(a) >= BigInt(b) ? a : b;
+}
+/** True when `id` is a known id at or below `mark` (already read). */
+function atOrBelow(id: string | undefined, mark: string | undefined): boolean {
+  return !!id && !!mark && /^\d+$/.test(id) && /^\d+$/.test(mark) && BigInt(id) <= BigInt(mark);
+}
+
+/** Usable baseline for this owner, or undefined to walk everything. */
+export function usableXHistoryBaseline(baseline: XHistoryBaseline | null | undefined, ownerId: string, now: number): XHistoryBaseline | undefined {
+  if (!baseline || baseline.version !== 1 || baseline.ownerId !== ownerId) return undefined;
+  if (!(now - baseline.completedAt < X_HISTORY_FULL_REFRESH_MS) || baseline.completedAt > now) return undefined;
+  if (!baseline.messages || !baseline.modern || !baseline.legacy) return undefined;
+  if (!Object.values(baseline.messages).every((m) => m.messageId && m.conversationId)) return undefined;
+  return baseline;
+}
 function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("x_history_invalid_response");
   return value as Record<string, unknown>;
@@ -91,18 +149,32 @@ export async function scanXMessageHistory(opts: {
   fetchJson: (path: string) => Promise<unknown>;
   sleep: (ms: number) => Promise<void>; jitter: () => number;
   checkpoint?: XHistoryCheckpoint;
+  /** The last complete walk's result; with it only newer pages are read. */
+  baseline?: XHistoryBaseline;
+  now?: () => number;
   onPage?: (checkpoint: XHistoryCheckpoint) => Promise<void>;
-}): Promise<{ complete: boolean; messages: ScanMessage[]; profiles: XProfile[] }> {
+}): Promise<{ complete: boolean; messages: ScanMessage[]; profiles: XProfile[]; baseline?: XHistoryBaseline }> {
+  const now = opts.now ?? Date.now;
   if (!/^\d+$/.test(opts.ownerId)) throw new Error("x_history_owner_required");
   if (opts.checkpoint && (opts.checkpoint.version !== 1 || opts.checkpoint.ownerId !== opts.ownerId)) throw new Error("x_history_account_changed");
   // Old checkpoints already collapsed same-time messages; rescan instead of
   // claiming complete provider history from lossy timestamp-only observations.
   const reusable = opts.checkpoint && (opts.checkpoint.inboxStatus || !opts.checkpoint.visited.length) && Object.values(opts.checkpoint.messages).every((m) => m.messageId && m.conversationId);
+  const baseline = reusable ? undefined : usableXHistoryBaseline(opts.baseline, opts.ownerId, now());
   const state: XHistoryCheckpoint = reusable ? structuredClone(opts.checkpoint!) : {
     version: 1, ownerId: opts.ownerId,
     jobs: [{ kind: "initial" }, { kind: "requests" }, { kind: "legacyInitial" }],
-    messages: {}, conversations: [], excluded: [], visited: [], inboxStatus: {},
+    messages: baseline ? structuredClone(baseline.messages) : {},
+    conversations: [], excluded: [], visited: [], inboxStatus: {}, startedAt: now(),
+    ...(baseline ? { prior: {
+      modern: baseline.modern, legacy: baseline.legacy, inboxStatus: baseline.inboxStatus,
+      ...(baseline.legacyTimeline ? { legacyTimeline: baseline.legacyTimeline } : {}),
+    } } : {}),
+    marks: { modern: { ...baseline?.modern }, legacy: { ...baseline?.legacy } },
   };
+  const prior = state.prior;
+  const marks = state.marks ??= { modern: {}, legacy: {} };
+  const conversationKey = (id: string) => id.replace(":", "-");
   const inboxStatus = state.inboxStatus ??= {};
   const profiles = state.profiles ??= {};
   // Legacy pages carry each participant's public profile in a `users` map.
@@ -123,6 +195,8 @@ export async function scanXMessageHistory(opts: {
     const direction = sender === opts.ownerId ? "sent" : "received";
     if (!messageId || messageId.length > 128) throw new Error("x_history_missing_message_id");
     const conversationId = id.replace(":", "-");
+    if (sequenceId) marks.modern[conversationId] = maxId(marks.modern[conversationId], sequenceId)!;
+    if (legacyEventId && /^\d+$/.test(legacyEventId)) marks.legacy[conversationId] = maxId(marks.legacy[conversationId], legacyEventId)!;
     const key = JSON.stringify([conversationId, messageId]);
     const existing = state.messages[key];
     if (!existing || (sequenceId && (!existing.sequenceId || existing.time.endsWith(".000Z")))) {
@@ -143,6 +217,10 @@ export async function scanXMessageHistory(opts: {
   };
   const enqueueConversation = (id: string, entries: ChatEventMetadata[], more: boolean) => {
     if (!more || !counterpart(id, opts.ownerId) || state.conversations.includes(id)) return;
+    // Incremental: the summary's oldest message already reaches the mark, so
+    // nothing between them is unread.
+    const messages = entries.filter((e) => e.kind === 1);
+    if (messages.length && atOrBelow(minimum(messages), prior?.modern[conversationKey(id)])) return;
     state.conversations.push(id);
     state.jobs.push({ kind: "conversation", conversation: id, cursor: entries.length ? minimum(entries) : "9223372036854775807" });
   };
@@ -174,9 +252,12 @@ export async function scanXMessageHistory(opts: {
     const conversations = object(page.conversations ?? {});
     for (const [id, raw] of Object.entries(conversations)) {
       const other = counterpart(id, opts.ownerId);
-      if (!other || state.excluded.includes(other) || object(raw).type !== "ONE_TO_ONE") continue;
+      const conversation = object(raw);
+      if (!other || state.excluded.includes(other) || conversation.type !== "ONE_TO_ONE") continue;
       if (timeline) inboxStatus[other] ??= timeline === "untrusted" ? "pending" : "inbox";
       if (state.conversations.includes(id)) continue;
+      const newest = maxId(text(conversation.max_entry_id), text(conversation.sort_event_id));
+      if (atOrBelow(newest, prior?.legacy[conversationKey(id)])) continue;
       state.conversations.push(id);
       state.jobs.push({ kind: "legacyConversation", conversation: id });
     }
@@ -235,7 +316,7 @@ export async function scanXMessageHistory(opts: {
         if (data.has_more) {
           const cursor = minimum(entries);
           if (BigInt(cursor) >= BigInt(String(job.cursor))) throw new Error("x_history_repeated_cursor");
-          state.jobs.unshift({ ...job, cursor });
+          if (!atOrBelow(cursor, prior?.modern[conversationKey(job.conversation!)])) state.jobs.unshift({ ...job, cursor });
         }
         break;
       }
@@ -245,7 +326,7 @@ export async function scanXMessageHistory(opts: {
         const timelines = object(data.inbox_timelines);
         for (const timeline of ["trusted", "untrusted"] as const) {
           const cursor = legacyCursor(object(timelines[timeline]));
-          if (cursor) state.jobs.unshift({ kind: "legacyInbox", timeline, cursor });
+          if (cursor && !atOrBelow(cursor, prior?.legacyTimeline)) state.jobs.unshift({ kind: "legacyInbox", timeline, cursor });
         }
         break;
       }
@@ -255,7 +336,8 @@ export async function scanXMessageHistory(opts: {
         const cursor = legacyCursor(data);
         if (cursor) {
           if (job.cursor && BigInt(cursor) >= BigInt(String(job.cursor))) throw new Error("x_history_repeated_cursor");
-          state.jobs.unshift({ ...job, cursor });
+          const mark = job.kind === "legacyInbox" ? prior?.legacyTimeline : prior?.legacy[conversationKey(job.conversation!)];
+          if (!atOrBelow(cursor, mark)) state.jobs.unshift({ ...job, cursor });
         }
         break;
       }
@@ -265,6 +347,28 @@ export async function scanXMessageHistory(opts: {
     if (state.jobs.length) await opts.sleep(opts.jitter());
   }
   if (state.jobs.length) return { complete: false, messages: [], profiles: [] };
+  // A conversation the viewer deleted drops out of the baseline (messages and
+  // marks), so if it reappears it is read from the start.
+  const kept = Object.fromEntries(Object.entries(state.messages).filter(([, m]) => !state.excluded.includes(m.counterpart)));
+  const keptMarks = (all: Record<string, string>) => Object.fromEntries(Object.entries(all).filter(([id]) => {
+    const other = counterpart(id, opts.ownerId);
+    return other && !state.excluded.includes(other);
+  }));
+  const next: XHistoryBaseline = {
+    version: 1, ownerId: opts.ownerId, completedAt: now(),
+    messages: structuredClone(kept), modern: keptMarks(marks.modern), legacy: keptMarks(marks.legacy), inboxStatus: {},
+  };
+  const newestLegacy = Object.values(next.legacy).reduce<string | undefined>((a, b) => maxId(a, b), undefined);
+  // Every legacy entry created before this walk began was read; entries during
+  // it may not have been, so the timeline mark never passes the walk's start.
+  const startedAt = state.startedAt;
+  if (newestLegacy && startedAt) {
+    const floor = startedAt - LEGACY_TIMELINE_MARGIN_MS - X_EPOCH_MS;
+    if (floor > 0) {
+      const startId = (BigInt(floor) << 22n).toString();
+      next.legacyTimeline = BigInt(startId) < BigInt(newestLegacy) ? startId : newestLegacy;
+    }
+  }
   const observed = Object.values(state.messages).filter((m) => !state.excluded.includes(m.counterpart));
   // X Chat can expose the client message ID separately from the sequence.
   // Bridge to the legacy envelope only on shared provider identity and compatible metadata.
@@ -306,7 +410,11 @@ export async function scanXMessageHistory(opts: {
     set.add(m.direction); directions.set(m.counterpart, set);
   }
   const counterparts = new Set(observations.map((m) => m.counterpart));
-  return { complete: true, profiles: Object.values(profiles).filter((p) => counterparts.has(p.accountId)), messages: observations.map((m) => ({
+  for (const c of counterparts) {
+    const status = inboxStatus[c] ?? prior?.inboxStatus[c];
+    if (status) { inboxStatus[c] = status; next.inboxStatus[c] = status; }
+  }
+  return { complete: true, baseline: next, profiles: Object.values(profiles).filter((p) => counterparts.has(p.accountId)), messages: observations.map((m) => ({
     messageId: m.messageId, conversationId: m.conversationId,
     ...(m.legacyMessageId ? { legacyMessageId: m.legacyMessageId } : {}),
     counterpartProfileUrl: m.counterpart, lastMessageAt: m.time, direction: m.direction,

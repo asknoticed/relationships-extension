@@ -463,7 +463,8 @@ function hasAccountBoundState(state: Partial<State>): boolean {
     || state.lastScanCount != null
     || state.lastScanStartedAt != null
     || Object.keys(state.lastScanBySource ?? {}).length > 0
-    || Object.keys(state.hadReplyByConversation ?? {}).length > 0;
+    || Object.keys(state.hadReplyByConversation ?? {}).length > 0
+    || state.xHistoryBaseline != null;
 }
 
 async function withAccountStateMutation<T>(action: () => Promise<T>): Promise<T> {
@@ -1036,6 +1037,9 @@ export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResul
               ownerId,
               maxPages: effectiveMaxPages,
               checkpoint: initialItems[0] as XHistoryCheckpoint | undefined,
+              // Only this noticed account's own last walk; the lib also checks the X owner and age.
+              baseline: scanAccountId && state.xHistoryBaseline?.accountKey === scanAccountId ? state.xHistoryBaseline : undefined,
+              now,
               sleep,
               jitter,
               fetchJson: async (path) => {
@@ -1053,6 +1057,17 @@ export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResul
               },
             });
             if (!history.complete) return { ok: true, note: "history-in-progress" };
+            // The upload carries the full history either way, so the marks can
+            // advance now; a failed upload loses nothing on the next sync.
+            if (history.baseline && scanAccountId) {
+              try {
+                await updateCurrentScan(scanSource, scanAccountId, { xHistoryBaseline: { ...history.baseline, accountKey: scanAccountId } });
+              } catch (error) {
+                if (error instanceof ScanSupersededError) throw error;
+                // Storage full: the next sync reads the whole history again.
+                await setState({ xHistoryBaseline: null }).catch(() => undefined);
+              }
+            }
             results.messages = history.messages;
             results.messageHistory = { version: 1, complete: true };
             results.xProfiles = history.profiles;
@@ -1915,6 +1930,7 @@ async function handleExternal(
                 lastScanCount: null,
                 lastScanStartedAt: null,
                 hadReplyByConversation: {},
+                xHistoryBaseline: null,
                 scanFailures: {},
                 failedScanReports: {},
                 syncRecovery: {},
