@@ -1547,9 +1547,8 @@ function nextScanDueAt(state: Partial<State>, source: string): number | null {
   return due.length ? Math.max(...due) : null;
 }
 
-async function autoScanGrantedSources(): Promise<void> {
-  const state = await getState();
-  if (state.scanInProgress || (state.scanQueue?.length ?? 0) > 0) return;
+/** Granted networks whose automatic sync is due and can run now. */
+async function dueAutoScanSources(state: Partial<State>): Promise<string[]> {
   const targets: string[] = [];
   const recipes = recipesOf(state);
   for (const src of await grantedSources(recipes)) {
@@ -1570,6 +1569,13 @@ async function autoScanGrantedSources(): Promise<void> {
     if (!scanDue(state, src)) continue;
     targets.push(src);
   }
+  return targets;
+}
+
+async function autoScanGrantedSources(): Promise<void> {
+  const state = await getState();
+  if (state.scanInProgress || (state.scanQueue?.length ?? 0) > 0) return;
+  const targets = await dueAutoScanSources(state);
   if (targets.length === 0) return;
   const admission = await initializeScanPlan(targets, { queueIfBusy: true });
   if (admission.ok && admission.status === "started") await continueScanPlan();
@@ -1589,16 +1595,25 @@ async function queueUserRetry(source: string, accountId: string): Promise<{ ok: 
     const state = await getState();
     const recipes = recipesOf(state);
     const recipe = recipeForSource(recipes, source);
-    if (stableAccountId(state.account) !== accountId || !recipe || state.scanInProgress) return { ok: false };
+    if (stableAccountId(state.account) !== accountId || !recipe) return { ok: false };
     const scanSource = sourceOf(recipe);
-    const cooldown = scanCooldown(state, scanSource);
-    if (cooldown) return cooldown;
     const aliases = (source === "x" || source === "x_extension" ? ["x", "x_extension"] : [source])
       .filter(candidate => recipeForSource(recipes, candidate) === recipe);
+    const busy = state.scanInProgress === true;
+    // The network is already scanning: the user's request is already met.
+    if (busy && sourceAliases(state.scanSource ?? "").some(alias => aliases.includes(alias))) return { ok: true };
+    const cooldown = scanCooldown(state, scanSource);
+    if (cooldown) return cooldown;
+    // Another network's automatic sync that is due runs right after this one,
+    // so one Resync never leaves the other network behind.
+    const companions = (await dueAutoScanSources(state)).filter(candidate =>
+      !sourceAliases(candidate).some(alias => aliases.includes(alias)) && !scanCooldown(state, candidate));
     const recovery = { ...state.syncRecovery };
     const pending = { ...state.pendingScans };
     const tabIds = { ...state.syncTabIds };
-    const retryState = retrySourceState(state, scanSource);
+    // A running scan owns the checkpoint fields; the queued retry restores its
+    // own when it starts.
+    const retryState = busy ? resetSourceFailure(state, scanSource) : retrySourceState(state, scanSource);
     const scanFailures = { ...retryState.scanFailures };
     const closingTabs = new Set<number>();
     for (const alias of aliases) {
@@ -1609,9 +1624,10 @@ async function queueUserRetry(source: string, accountId: string): Promise<{ ok: 
       delete tabIds[alias];
     }
     recovery[scanSource] = { rescans: 0, uploads: 0, status: "retrying" };
-    await setState({ ...retryState, scanFailures, syncRecovery: recovery, pendingScans: pending, syncTabIds: tabIds,
+    const { scanRetryCount: _count, scanRetryAt: _at, ...sourceRetry } = retryState;
+    await setState({ ...(busy ? sourceRetry : retryState), scanFailures, syncRecovery: recovery, pendingScans: pending, syncTabIds: tabIds,
       ...(state.syncTabId != null && closingTabs.has(state.syncTabId) ? { syncTabId: null } : {}),
-      scanQueue: [...new Set([...(state.scanQueue ?? []).filter(candidate => !aliases.includes(candidate)), scanSource])] });
+      scanQueue: [...new Set([...(state.scanQueue ?? []).filter(candidate => !aliases.includes(candidate)), scanSource, ...companions])] });
     for (const tabId of closingTabs) await chrome.tabs.remove(tabId).catch(() => {});
     return { ok: true };
   });
@@ -1787,6 +1803,7 @@ async function buildStatus(): Promise<Record<string, unknown>> {
         granted: isGranted,
         signedIn: isGranted ? await isSignedIn(recipe) : null,
         pending: pendingSource != null,
+        queued: aliases.some((candidate) => state.scanQueue?.includes(candidate) ?? false),
         refreshAvailableAt: scanCooldown(state, source)?.retryAt ?? null,
         lastScanAt: lastSource ? lastBy[lastSource]?.at ?? null : null,
         lastScanCount: lastSource ? lastBy[lastSource]?.count ?? null : null,
