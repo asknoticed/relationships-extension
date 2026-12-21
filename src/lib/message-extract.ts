@@ -436,6 +436,9 @@ export function computeHadReplyFromEvents(
   return sawSelf && sawCounterpart;
 }
 
+/** How many of a conversation's most recent messages a scan carries. */
+export const MAX_CONVERSATION_EVENTS = 20;
+
 /** One message of a conversation: when it was sent and by which side. Never text. */
 export type ConversationMessageEvent = { sentAt: string; direction: "sent" | "received" };
 
@@ -458,7 +461,7 @@ function sentAtIso(value: unknown): string | null {
  * NT-401 — the messages on a conversation's events page (the page the two-way
  * probe already fetched): when each was sent and by which side, oldest first.
  * Reads the sender (as `computeHadReplyFromEvents` does) and the sent time, never
- * the text. Empty without a `sentAtPath`, an owner id or usable events. Pure.
+ * the text. At most the MAX_CONVERSATION_EVENTS most recent. Empty without a `sentAtPath`, an owner id or usable events. Pure.
  */
 export function extractConversationMessageEvents(
   eventsPage: unknown,
@@ -475,5 +478,6 @@ export function extractConversationMessageEvents(
     if (sender === "" || sentAt === null) continue;
     events.push({ sentAt, direction: sender.includes(selfId) ? "sent" : "received" });
   }
-  return events.sort((a, b) => a.sentAt.localeCompare(b.sentAt));
+  // The most recent MAX_CONVERSATION_EVENTS, whatever the page's size and order.
+  return events.sort((a, b) => a.sentAt.localeCompare(b.sentAt)).slice(-MAX_CONVERSATION_EVENTS);
 }

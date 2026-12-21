@@ -77,7 +77,9 @@ already fetches one page of each new or changed conversation. When the recipe's 
 `sentAtPath`, `extractConversationMessageEvents` also reads when each message on that page was sent and by
 which side, and the scan message carries them as `events` (never text, no extra request). The page also
 says who wrote last, which the conversations list only guesses from the unread count, so the summary's
-`direction` takes it and the verdict cache keeps it for scans that reuse a cached verdict. Without a
+`direction` and `lastMessageAt` take the last message's own, and the verdict cache keeps both for scans
+that reuse a cached verdict, so noticed keeps one row for that message. A scan carries at most the 20 most
+recent messages of a conversation. Without a
 `sentAtPath` the scan is unchanged.
 
 **Incremental X DM history (1.6.2).** A complete `scanXMessageHistory` walk returns a `baseline`: its

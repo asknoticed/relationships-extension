@@ -179,7 +179,7 @@ export type State = {
    */
   hadReplyByConversation?: Record<
     string,
-    { at: number; had_reply: boolean; direction?: "sent" | "received" }
+    { at: number; had_reply: boolean; direction?: "sent" | "received"; sentAt?: string }
   > | null;
   /**
    * The last complete X DM walk (metadata only) and its per-conversation marks,

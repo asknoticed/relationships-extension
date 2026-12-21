@@ -836,9 +836,16 @@ type ConversationProbe = {
   /** Who wrote the conversation's last message, as read from its page. The
    *  conversations list cannot say, so its summary only guesses. */
   direction?: "sent" | "received";
+  /** When that last message was sent. The list's own time is the conversation's
+   *  last activity, which need not be a message's, so the summary names the
+   *  message by this instead and noticed keeps one row for it across scans. */
+  lastMessageAt?: string;
   events?: ConversationMessageEvent[];
 };
-type ProbeCache = Record<string, { at: number; had_reply: boolean; direction?: "sent" | "received" }>;
+type ProbeCache = Record<
+  string,
+  { at: number; had_reply: boolean; direction?: "sent" | "received"; sentAt?: string }
+>;
 
 async function runLinkedInMessageEventsPass(
   recipe: ScanRecipe,
@@ -879,6 +886,7 @@ async function runLinkedInMessageEventsPass(
       out.set(t.counterpartProfileUrl, {
         had_reply: cached.had_reply,
         ...(cached.direction ? { direction: cached.direction } : {}),
+        ...(cached.sentAt ? { lastMessageAt: cached.sentAt } : {}),
       });
       nextCache[t.conversationUrn] = cached;
     } else {
@@ -919,10 +927,16 @@ async function runLinkedInMessageEventsPass(
         // NT-401 — the same page also says when each message was sent, when the
         // recipe names where. A cached verdict (above) has no page to read.
         const events = extractConversationMessageEvents(json, me, selfId);
-        const last = events.at(-1)?.direction;
-        const direction = last ? { direction: last } : {};
-        out.set(t.counterpartProfileUrl, { had_reply: hr, ...direction, ...(events.length > 0 ? { events } : {}) });
-        nextCache[t.conversationUrn] = { at: t.lastActivityAtMs, had_reply: hr, ...direction };
+        const last = events.at(-1);
+        out.set(t.counterpartProfileUrl, {
+          had_reply: hr,
+          ...(last ? { direction: last.direction, lastMessageAt: last.sentAt, events } : {}),
+        });
+        nextCache[t.conversationUrn] = {
+          at: t.lastActivityAtMs,
+          had_reply: hr,
+          ...(last ? { direction: last.direction, sentAt: last.sentAt } : {}),
+        };
       }
     } catch {
       // best-effort per conversation — a failure just omits had_reply, but a

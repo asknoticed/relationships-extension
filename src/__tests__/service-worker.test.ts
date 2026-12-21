@@ -2379,7 +2379,15 @@ describe("service worker", () => {
     expect(byCp["https://www.linkedin.com/in/jane"]!.direction).toBe("received");
     expect(byCp["https://www.linkedin.com/in/bob"]!.direction).toBe("sent");
     expect((stored.hadReplyByConversation as Record<string, unknown>)["urn:li:msg_conversation:jane"])
-      .toEqual({ at: 1750000900000, had_reply: true, direction: "received" });
+      .toEqual({
+        at: 1750000900000,
+        had_reply: true,
+        direction: "received",
+        sentAt: new Date(1750000060000).toISOString(),
+      });
+    // The summary names the last message by its own sent time, not the conversation's
+    // last-activity time, so noticed keeps one row for it across scans.
+    expect(byCp["https://www.linkedin.com/in/jane"]!.lastMessageAt).toBe(new Date(1750000060000).toISOString());
     expect(JSON.stringify(stored.pendingScans)).not.toContain("SECRET");
     // Still one events request per conversation: the times come from the same page.
     expect(probed).toHaveLength(2);
@@ -2397,7 +2405,12 @@ describe("service worker", () => {
     await dispatchExternal({ type: "pair", recipe: timedRecipe, account }, noticedSender);
     await chrome.storage.local.set({
       hadReplyByConversation: {
-        "urn:li:msg_conversation:jane": { at: 1750000900000, had_reply: true, direction: "received" },
+        "urn:li:msg_conversation:jane": {
+          at: 1750000900000,
+          had_reply: true,
+          direction: "received",
+          sentAt: "2025-06-15T15:06:40.000Z",
+        },
         "urn:li:msg_conversation:bob": { at: 1750000000000, had_reply: false },
       },
     });
@@ -2429,9 +2442,12 @@ describe("service worker", () => {
     expect(msgs.map((m) => m.had_reply).sort()).toEqual([false, true]);
     expect(msgs.every((m) => m.events === undefined)).toBe(true);
     // The side read on an earlier scan is kept; without one, the list's guess stands.
-    const byCp = Object.fromEntries(msgs.map((m) => [m.counterpartProfileUrl, m.direction]));
-    expect(byCp["https://www.linkedin.com/in/jane"]).toBe("received");
-    expect(byCp["https://www.linkedin.com/in/bob"]).toBe("sent");
+    const byCp = Object.fromEntries(msgs.map((m) => [m.counterpartProfileUrl, m]));
+    expect(byCp["https://www.linkedin.com/in/jane"]!.direction).toBe("received");
+    expect(byCp["https://www.linkedin.com/in/bob"]!.direction).toBe("sent");
+    // And so is the last message's own time, so this scan names the same message.
+    expect(byCp["https://www.linkedin.com/in/jane"]!.lastMessageAt).toBe("2025-06-15T15:06:40.000Z");
+    expect(byCp["https://www.linkedin.com/in/bob"]!.lastMessageAt).toBe(new Date(1750000000000).toISOString());
   });
 
   it("29-li-b. a failing events probe degrades gracefully: had_reply omitted, messages + connections still import", async () => {

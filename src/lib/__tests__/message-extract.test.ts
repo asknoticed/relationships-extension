@@ -476,6 +476,14 @@ describe("extractConversationMessageEvents (NT-401)", () => {
     expect(extractConversationMessageEvents({}, cfg, SELF)).toEqual([]);
   });
 
+  it("keeps the 20 most recent messages of a longer page", () => {
+    const elements = Array.from({ length: 45 }, (_, index) => timed(index % 2 ? jane : self, 1757667600000 + index * 60_000));
+    const events = extractConversationMessageEvents(page(elements), cfg, SELF);
+    expect(events).toHaveLength(20);
+    expect(events[0]!.sentAt).toBe(new Date(1757667600000 + 25 * 60_000).toISOString());
+    expect(events.at(-1)!.sentAt).toBe(new Date(1757667600000 + 44 * 60_000).toISOString());
+  });
+
   it("carries nothing but the time and the side", () => {
     const events = extractConversationMessageEvents(page([timed(jane, 1757788200000)]), cfg, SELF);
     expect(Object.keys(events[0]!).sort()).toEqual(["direction", "sentAt"]);
