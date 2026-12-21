@@ -444,13 +444,16 @@ export type ConversationMessageEvent = { sentAt: string; direction: "sent" | "re
 
 /** LinkedIn messaging began after this; an earlier time means the path or its unit is wrong. */
 const EARLIEST_SENT_AT_MS = Date.UTC(2003, 0, 1);
-const LATEST_SENT_AT_SLACK_MS = 24 * 60 * 60 * 1000;
+/** No real message is this late; a later time is a wrong unit (microseconds read as ms, say). */
+const LATEST_SENT_AT_MS = Date.UTC(2100, 0, 1);
 
 /**
  * A message's sent time as ISO 8601, from epoch ms or a date string; null if
- * unusable. A time outside what a LinkedIn message can have (before 2003, or
- * over a day ahead, as epoch seconds read as ms would be) is unusable too, so a
- * wrong path or unit sends no events and leaves the scan as it is today.
+ * unusable. A time no LinkedIn message can have (before 2003, as epoch seconds
+ * read as ms would be, or after 2100, as microseconds would be) is unusable too,
+ * so a wrong path or unit sends no events and leaves the scan as it is today.
+ * The bounds are fixed, not the device clock: a slow clock must not drop the
+ * newest messages.
  */
 function sentAtIso(value: unknown): string | null {
   const ms =
@@ -461,7 +464,7 @@ function sentAtIso(value: unknown): string | null {
           ? Number(value.trim())
           : Date.parse(value)
         : Number.NaN;
-  if (!Number.isFinite(ms) || ms < EARLIEST_SENT_AT_MS || ms > Date.now() + LATEST_SENT_AT_SLACK_MS) return null;
+  if (!Number.isFinite(ms) || ms < EARLIEST_SENT_AT_MS || ms >= LATEST_SENT_AT_MS) return null;
   const date = new Date(ms);
   return Number.isNaN(date.getTime()) ? null : date.toISOString();
 }

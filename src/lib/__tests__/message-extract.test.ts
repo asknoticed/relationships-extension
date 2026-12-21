@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import {
   extractDmEntries,
   extractParticipantConversations,
@@ -462,11 +462,21 @@ describe("extractConversationMessageEvents (NT-401)", () => {
 
   it("skips a time no LinkedIn message can have, such as epoch seconds read as milliseconds", () => {
     const events = extractConversationMessageEvents(
-      page([timed(jane, 1757788200), timed(jane, "1999-12-31T00:00:00Z"), timed(jane, Date.now() + 7 * 86_400_000)]),
+      page([timed(jane, 1757788200), timed(jane, "1999-12-31T00:00:00Z"), timed(jane, 1757788200000000)]),
       cfg,
       SELF,
     );
     expect(events).toEqual([]);
+  });
+
+  it("keeps a message newer than a slow device clock", () => {
+    vi.useFakeTimers({ now: Date.UTC(2025, 8, 10) });
+    try {
+      expect(extractConversationMessageEvents(page([timed(jane, 1757788200000)]), cfg, SELF))
+        .toEqual([{ sentAt: "2025-09-13T18:30:00.000Z", direction: "received" }]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("skips a message with no sender or no usable time", () => {
