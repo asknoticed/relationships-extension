@@ -460,6 +460,15 @@ describe("extractConversationMessageEvents (NT-401)", () => {
       .toEqual([{ sentAt: "2025-09-13T18:30:00.000Z", direction: "received" }]);
   });
 
+  it("skips a time no LinkedIn message can have, such as epoch seconds read as milliseconds", () => {
+    const events = extractConversationMessageEvents(
+      page([timed(jane, 1757788200), timed(jane, "1999-12-31T00:00:00Z"), timed(jane, Date.now() + 7 * 86_400_000)]),
+      cfg,
+      SELF,
+    );
+    expect(events).toEqual([]);
+  });
+
   it("skips a message with no sender or no usable time", () => {
     const events = extractConversationMessageEvents(
       page([timed("", 1757788200000), timed(jane, null), timed(jane, "soon"), timed(jane, -5), timed(self, 1757667600000)]),
