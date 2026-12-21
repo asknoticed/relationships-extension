@@ -40,6 +40,9 @@ import {
   tweetsArrayOf,
   extractConversationEventTargets,
   computeHadReplyFromEvents,
+  extractConversationMessageEvents,
+  MAX_CONVERSATION_EVENTS,
+  type ConversationMessageEvent,
   encodeRestliValue,
 } from "./lib/message-extract";
 import type { XTweetEdgeRow } from "./lib/message-extract";
@@ -827,6 +830,48 @@ async function runTweetsPass(
  * log-everything path. A failed probe leaves no cache entry, so it is naturally
  * re-tried on the NEXT scan (never within one).
  */
+/** What the probe learned about one conversation: the two-way flag and, when the
+ *  recipe names a `sentAtPath`, the messages on the page it read (NT-401). */
+type ConversationProbe = {
+  had_reply: boolean;
+  /** Who wrote the conversation's last message, as read from its page. The
+   *  conversations list cannot say, so its summary only guesses. */
+  direction?: "sent" | "received";
+  /** When that last message was sent. The list's own time is the conversation's
+   *  last activity, which need not be a message's, so the summary names the
+   *  message by this instead and noticed keeps one row for it across scans. */
+  lastMessageAt?: string;
+  events?: ConversationMessageEvent[];
+};
+/**
+ * One person can have two 1:1 conversations (a thread and an InMail, say), and
+ * the scan reports per person. What their pages say is combined: the messages of
+ * both, the side and time of the later last message, and two-way if either was or
+ * the two together are. Without message times there is nothing to combine, and the
+ * later-read conversation stands, as before.
+ */
+function combineProbes(a: ConversationProbe, b: ConversationProbe): ConversationProbe {
+  if (!a.lastMessageAt && !b.lastMessageAt) return b;
+  const byTime = new Map<string, ConversationMessageEvent>();
+  for (const event of [...(a.events ?? []), ...(b.events ?? [])]) byTime.set(event.sentAt, event);
+  const events = [...byTime.values()]
+    .sort((x, y) => x.sentAt.localeCompare(y.sentAt))
+    .slice(-MAX_CONVERSATION_EVENTS);
+  const later = (b.lastMessageAt ?? "") > (a.lastMessageAt ?? "") ? b : a;
+  const sides = new Set([a.direction, b.direction, ...events.map((event) => event.direction)]);
+  return {
+    had_reply: a.had_reply || b.had_reply || (sides.has("sent") && sides.has("received")),
+    ...(later.direction ? { direction: later.direction } : {}),
+    ...(later.lastMessageAt ? { lastMessageAt: later.lastMessageAt } : {}),
+    ...(events.length > 0 ? { events } : {}),
+  };
+}
+
+type ProbeCache = Record<
+  string,
+  { at: number; had_reply: boolean; direction?: "sent" | "received"; sentAt?: string }
+>;
+
 async function runLinkedInMessageEventsPass(
   recipe: ScanRecipe,
   headers: Record<string, string>,
@@ -834,9 +879,13 @@ async function runLinkedInMessageEventsPass(
   selfId: string,
   sleep: (ms: number) => Promise<void>,
   assertCurrent?: () => Promise<void>,
-  persistCache?: (cache: Record<string, { at: number; had_reply: boolean }>) => Promise<void>,
-): Promise<Map<string, boolean>> {
-  const out = new Map<string, boolean>();
+  persistCache?: (cache: ProbeCache) => Promise<void>,
+): Promise<Map<string, ConversationProbe>> {
+  const out = new Map<string, ConversationProbe>();
+  const record = (counterpart: string, probe: ConversationProbe): void => {
+    const seen = out.get(counterpart);
+    out.set(counterpart, seen ? combineProbes(seen, probe) : probe);
+  };
   const m = recipe.messages;
   const me = m?.messageEvents;
   // No probe configured, or self unresolved (can't attribute senders) → omit all.
@@ -858,12 +907,16 @@ async function runLinkedInMessageEventsPass(
   // Split cached-and-unchanged (reuse the verdict, no fetch) from new/changed
   // (needs a probe). The cap bounds actual FETCHES, not cache reuse.
   const cache = (await getState()).hadReplyByConversation ?? {};
-  const nextCache: Record<string, { at: number; had_reply: boolean }> = {};
+  const nextCache: ProbeCache = {};
   const needProbe: typeof targets = [];
   for (const t of targets) {
     const cached = cache[t.conversationUrn];
     if (cached && cached.at >= t.lastActivityAtMs) {
-      out.set(t.counterpartProfileUrl, cached.had_reply);
+      record(t.counterpartProfileUrl, {
+        had_reply: cached.had_reply,
+        ...(cached.direction ? { direction: cached.direction } : {}),
+        ...(cached.sentAt ? { lastMessageAt: cached.sentAt } : {}),
+      });
       nextCache[t.conversationUrn] = cached;
     } else {
       needProbe.push(t);
@@ -900,8 +953,19 @@ async function runLinkedInMessageEventsPass(
       const json = await res.json();
       const hr = computeHadReplyFromEvents(json, me, selfId);
       if (hr !== undefined) {
-        out.set(t.counterpartProfileUrl, hr);
-        nextCache[t.conversationUrn] = { at: t.lastActivityAtMs, had_reply: hr };
+        // NT-401 — the same page also says when each message was sent, when the
+        // recipe names where. A cached verdict (above) has no page to read.
+        const events = extractConversationMessageEvents(json, me, selfId);
+        const last = events.at(-1);
+        record(t.counterpartProfileUrl, {
+          had_reply: hr,
+          ...(last ? { direction: last.direction, lastMessageAt: last.sentAt, events } : {}),
+        });
+        nextCache[t.conversationUrn] = {
+          at: t.lastActivityAtMs,
+          had_reply: hr,
+          ...(last ? { direction: last.direction, sentAt: last.sentAt } : {}),
+        };
       }
     } catch {
       // best-effort per conversation — a failure just omits had_reply, but a
@@ -1183,11 +1247,11 @@ export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResul
         (cache) => updateCurrentScan(scanSource, scanAccountId, {
           hadReplyByConversation: cache,
         }),
-      ).catch(() => new Map<string, boolean>());
+      ).catch(() => new Map<string, ConversationProbe>());
       if (hadReplyByCounterpart.size > 0) {
         results.messages = results.messages.map((msg) =>
           hadReplyByCounterpart.has(msg.counterpartProfileUrl)
-            ? { ...msg, had_reply: hadReplyByCounterpart.get(msg.counterpartProfileUrl) }
+            ? { ...msg, ...hadReplyByCounterpart.get(msg.counterpartProfileUrl) }
             : msg,
         );
       }

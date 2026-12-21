@@ -2322,6 +2322,198 @@ describe("service worker", () => {
     expect(JSON.stringify(stored.pendingScans)).not.toContain("SECRET");
   });
 
+  it("29-li-events. with a sentAtPath the probe also sends each message's time and side, and no extra request (NT-401)", async () => {
+    const chrome = getChrome();
+    const timedRecipe = {
+      ...liMessagesRecipe,
+      messages: {
+        ...liMessagesRecipe.messages,
+        messageEvents: { ...liMessagesRecipe.messages.messageEvents, sentAtPath: "deliveredAt" },
+      },
+    };
+    const timedEventsFor = (urn: string) => {
+      const page = eventsFor(urn);
+      const elements = page.data.messengerMessagesByConversation.elements
+        .map((element, index) => ({ ...element, deliveredAt: 1750000000000 + index * 60_000 }));
+      return { data: { messengerMessagesByConversation: { elements } } };
+    };
+    await dispatchExternal({ type: "pair", recipe: timedRecipe, account }, noticedSender);
+    vi.spyOn(chrome.cookies, "get").mockResolvedValue({ name: "tok", value: "abc" });
+    let connCall = 0;
+    const probed: string[] = [];
+    const fetchImpl = vi.fn(async (url: string) => {
+      if (url.includes("/voyager/api/me"))
+        return { ok: true, json: async () => ({ miniProfile: { entityUrn: "urn:li:fsd_profile:ACoAACself" } }) } as Response;
+      if (url.includes("/msg/events")) {
+        probed.push(decodeURIComponent(url));
+        return { ok: true, json: async () => timedEventsFor(decodeURIComponent(url)) } as Response;
+      }
+      if (url.includes("/msg/conversations"))
+        return { ok: true, json: async () => conversationsPage } as Response;
+      connCall += 1;
+      const elements = connCall === 1 ? [makeElement("a"), makeElement("b")] : [];
+      return { ok: true, json: async () => ({ elements }) } as Response;
+    });
+    const res = await sw.runScan(undefined, {
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleep: async () => {},
+      jitter: () => 0,
+      nowMs: () => 1,
+    });
+    expect(res.ok).toBe(true);
+    const stored = await chrome.storage.local.get(null);
+    const byCp = Object.fromEntries(messagesPayload(stored).map((m) => [m.counterpartProfileUrl, m]));
+    expect(byCp["https://www.linkedin.com/in/jane"]).toMatchObject({
+      had_reply: true,
+      events: [
+        { sentAt: new Date(1750000000000).toISOString(), direction: "sent" },
+        { sentAt: new Date(1750000060000).toISOString(), direction: "received" },
+      ],
+    });
+    expect(byCp["https://www.linkedin.com/in/bob"]).toMatchObject({
+      had_reply: false,
+      events: [{ sentAt: new Date(1750000000000).toISOString(), direction: "sent" }],
+    });
+    // The conversations list cannot say who wrote last (it guesses "sent" for a
+    // read conversation); the page can, so the summary takes the last message's side.
+    expect(byCp["https://www.linkedin.com/in/jane"]!.direction).toBe("received");
+    expect(byCp["https://www.linkedin.com/in/bob"]!.direction).toBe("sent");
+    expect((stored.hadReplyByConversation as Record<string, unknown>)["urn:li:msg_conversation:jane"])
+      .toEqual({
+        at: 1750000900000,
+        had_reply: true,
+        direction: "received",
+        sentAt: new Date(1750000060000).toISOString(),
+      });
+    // The summary names the last message by its own sent time, not the conversation's
+    // last-activity time, so noticed keeps one row for it across scans.
+    expect(byCp["https://www.linkedin.com/in/jane"]!.lastMessageAt).toBe(new Date(1750000060000).toISOString());
+    expect(JSON.stringify(stored.pendingScans)).not.toContain("SECRET");
+    // Still one events request per conversation: the times come from the same page.
+    expect(probed).toHaveLength(2);
+  });
+
+  it("29-li-events-c. two conversations with the same person send both conversations' messages (NT-401)", async () => {
+    const chrome = getChrome();
+    const timedRecipe = {
+      ...liMessagesRecipe,
+      messages: {
+        ...liMessagesRecipe.messages,
+        messageEvents: { ...liMessagesRecipe.messages.messageEvents, sentAtPath: "deliveredAt" },
+      },
+    };
+    // A normal thread and an older second thread (an InMail, say) with jane.
+    const twoThreads = {
+      data: {
+        messengerConversationsBySyncToken: {
+          elements: [
+            convo("urn:li:msg_conversation:jane-new", "jane", 1750000900000),
+            convo("urn:li:msg_conversation:jane-old", "jane", 1740000000000),
+          ],
+        },
+      },
+    };
+    const self = "urn:li:fsd_profile:ACoAACself";
+    const jane = "urn:li:fsd_profile:ACoAAAjane";
+    const pageFor = (urn: string) => ({
+      data: {
+        messengerMessagesByConversation: {
+          elements: urn.includes("jane-new")
+            ? [{ ...evt(self), deliveredAt: 1750000900000 }]
+            : [{ ...evt(jane), deliveredAt: 1740000000000 }],
+        },
+      },
+    });
+    await dispatchExternal({ type: "pair", recipe: timedRecipe, account }, noticedSender);
+    vi.spyOn(chrome.cookies, "get").mockResolvedValue({ name: "tok", value: "abc" });
+    let connCall = 0;
+    const fetchImpl = vi.fn(async (url: string) => {
+      if (url.includes("/voyager/api/me"))
+        return { ok: true, json: async () => ({ miniProfile: { entityUrn: self } }) } as Response;
+      if (url.includes("/msg/events"))
+        return { ok: true, json: async () => pageFor(decodeURIComponent(url)) } as Response;
+      if (url.includes("/msg/conversations"))
+        return { ok: true, json: async () => twoThreads } as Response;
+      connCall += 1;
+      const elements = connCall === 1 ? [makeElement("a"), makeElement("b")] : [];
+      return { ok: true, json: async () => ({ elements }) } as Response;
+    });
+    const res = await sw.runScan(undefined, {
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleep: async () => {},
+      jitter: () => 0,
+      nowMs: () => 1,
+    });
+    expect(res.ok).toBe(true);
+    const msgs = messagesPayload(await chrome.storage.local.get(null))
+      .filter((m) => m.counterpartProfileUrl === "https://www.linkedin.com/in/jane");
+    const sent = new Set(msgs.flatMap((m) => (m.events as Array<{ sentAt: string; direction: string }> | undefined) ?? [])
+      .map((event) => `${event.sentAt}|${event.direction}`));
+    expect(sent).toEqual(new Set([
+      `${new Date(1740000000000).toISOString()}|received`,
+      `${new Date(1750000900000).toISOString()}|sent`,
+    ]));
+    // One side wrote in each thread: between them it went both ways, and I wrote last.
+    for (const m of msgs) expect(m).toMatchObject({ had_reply: true, direction: "sent" });
+  });
+
+  it("29-li-events-b. a conversation whose verdict comes from the cache sends no messages (NT-401)", async () => {
+    const chrome = getChrome();
+    const timedRecipe = {
+      ...liMessagesRecipe,
+      messages: {
+        ...liMessagesRecipe.messages,
+        messageEvents: { ...liMessagesRecipe.messages.messageEvents, sentAtPath: "deliveredAt" },
+      },
+    };
+    await dispatchExternal({ type: "pair", recipe: timedRecipe, account }, noticedSender);
+    await chrome.storage.local.set({
+      hadReplyByConversation: {
+        "urn:li:msg_conversation:jane": {
+          at: 1750000900000,
+          had_reply: true,
+          direction: "received",
+          sentAt: "2025-06-15T15:06:40.000Z",
+        },
+        "urn:li:msg_conversation:bob": { at: 1750000000000, had_reply: false },
+      },
+    });
+    vi.spyOn(chrome.cookies, "get").mockResolvedValue({ name: "tok", value: "abc" });
+    let connCall = 0;
+    let probes = 0;
+    const fetchImpl = vi.fn(async (url: string) => {
+      if (url.includes("/voyager/api/me"))
+        return { ok: true, json: async () => ({ miniProfile: { entityUrn: "urn:li:fsd_profile:ACoAACself" } }) } as Response;
+      if (url.includes("/msg/events")) {
+        probes += 1;
+        return { ok: true, json: async () => eventsFor(decodeURIComponent(url)) } as Response;
+      }
+      if (url.includes("/msg/conversations"))
+        return { ok: true, json: async () => conversationsPage } as Response;
+      connCall += 1;
+      const elements = connCall === 1 ? [makeElement("a"), makeElement("b")] : [];
+      return { ok: true, json: async () => ({ elements }) } as Response;
+    });
+    const res = await sw.runScan(undefined, {
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleep: async () => {},
+      jitter: () => 0,
+      nowMs: () => 1,
+    });
+    expect(res.ok).toBe(true);
+    expect(probes).toBe(0);
+    const msgs = messagesPayload(await chrome.storage.local.get(null));
+    expect(msgs.map((m) => m.had_reply).sort()).toEqual([false, true]);
+    expect(msgs.every((m) => m.events === undefined)).toBe(true);
+    // The side read on an earlier scan is kept; without one, the list's guess stands.
+    const byCp = Object.fromEntries(msgs.map((m) => [m.counterpartProfileUrl, m]));
+    expect(byCp["https://www.linkedin.com/in/jane"]!.direction).toBe("received");
+    expect(byCp["https://www.linkedin.com/in/bob"]!.direction).toBe("sent");
+    // And so is the last message's own time, so this scan names the same message.
+    expect(byCp["https://www.linkedin.com/in/jane"]!.lastMessageAt).toBe("2025-06-15T15:06:40.000Z");
+    expect(byCp["https://www.linkedin.com/in/bob"]!.lastMessageAt).toBe(new Date(1750000000000).toISOString());
+  });
+
   it("29-li-b. a failing events probe degrades gracefully: had_reply omitted, messages + connections still import", async () => {
     const chrome = getChrome();
     await dispatchExternal({ type: "pair", recipe: liMessagesRecipe, account }, noticedSender);
