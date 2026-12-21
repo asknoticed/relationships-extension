@@ -2393,6 +2393,70 @@ describe("service worker", () => {
     expect(probed).toHaveLength(2);
   });
 
+  it("29-li-events-c. two conversations with the same person send both conversations' messages (NT-401)", async () => {
+    const chrome = getChrome();
+    const timedRecipe = {
+      ...liMessagesRecipe,
+      messages: {
+        ...liMessagesRecipe.messages,
+        messageEvents: { ...liMessagesRecipe.messages.messageEvents, sentAtPath: "deliveredAt" },
+      },
+    };
+    // A normal thread and an older second thread (an InMail, say) with jane.
+    const twoThreads = {
+      data: {
+        messengerConversationsBySyncToken: {
+          elements: [
+            convo("urn:li:msg_conversation:jane-new", "jane", 1750000900000),
+            convo("urn:li:msg_conversation:jane-old", "jane", 1740000000000),
+          ],
+        },
+      },
+    };
+    const self = "urn:li:fsd_profile:ACoAACself";
+    const jane = "urn:li:fsd_profile:ACoAAAjane";
+    const pageFor = (urn: string) => ({
+      data: {
+        messengerMessagesByConversation: {
+          elements: urn.includes("jane-new")
+            ? [{ ...evt(self), deliveredAt: 1750000900000 }]
+            : [{ ...evt(jane), deliveredAt: 1740000000000 }],
+        },
+      },
+    });
+    await dispatchExternal({ type: "pair", recipe: timedRecipe, account }, noticedSender);
+    vi.spyOn(chrome.cookies, "get").mockResolvedValue({ name: "tok", value: "abc" });
+    let connCall = 0;
+    const fetchImpl = vi.fn(async (url: string) => {
+      if (url.includes("/voyager/api/me"))
+        return { ok: true, json: async () => ({ miniProfile: { entityUrn: self } }) } as Response;
+      if (url.includes("/msg/events"))
+        return { ok: true, json: async () => pageFor(decodeURIComponent(url)) } as Response;
+      if (url.includes("/msg/conversations"))
+        return { ok: true, json: async () => twoThreads } as Response;
+      connCall += 1;
+      const elements = connCall === 1 ? [makeElement("a"), makeElement("b")] : [];
+      return { ok: true, json: async () => ({ elements }) } as Response;
+    });
+    const res = await sw.runScan(undefined, {
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleep: async () => {},
+      jitter: () => 0,
+      nowMs: () => 1,
+    });
+    expect(res.ok).toBe(true);
+    const msgs = messagesPayload(await chrome.storage.local.get(null))
+      .filter((m) => m.counterpartProfileUrl === "https://www.linkedin.com/in/jane");
+    const sent = new Set(msgs.flatMap((m) => (m.events as Array<{ sentAt: string; direction: string }> | undefined) ?? [])
+      .map((event) => `${event.sentAt}|${event.direction}`));
+    expect(sent).toEqual(new Set([
+      `${new Date(1740000000000).toISOString()}|received`,
+      `${new Date(1750000900000).toISOString()}|sent`,
+    ]));
+    // One side wrote in each thread: between them it went both ways, and I wrote last.
+    for (const m of msgs) expect(m).toMatchObject({ had_reply: true, direction: "sent" });
+  });
+
   it("29-li-events-b. a conversation whose verdict comes from the cache sends no messages (NT-401)", async () => {
     const chrome = getChrome();
     const timedRecipe = {

@@ -41,6 +41,7 @@ import {
   extractConversationEventTargets,
   computeHadReplyFromEvents,
   extractConversationMessageEvents,
+  MAX_CONVERSATION_EVENTS,
   type ConversationMessageEvent,
   encodeRestliValue,
 } from "./lib/message-extract";
@@ -842,6 +843,30 @@ type ConversationProbe = {
   lastMessageAt?: string;
   events?: ConversationMessageEvent[];
 };
+/**
+ * One person can have two 1:1 conversations (a thread and an InMail, say), and
+ * the scan reports per person. What their pages say is combined: the messages of
+ * both, the side and time of the later last message, and two-way if either was or
+ * the two together are. Without message times there is nothing to combine, and the
+ * later-read conversation stands, as before.
+ */
+function combineProbes(a: ConversationProbe, b: ConversationProbe): ConversationProbe {
+  if (!a.lastMessageAt && !b.lastMessageAt) return b;
+  const byTime = new Map<string, ConversationMessageEvent>();
+  for (const event of [...(a.events ?? []), ...(b.events ?? [])]) byTime.set(event.sentAt, event);
+  const events = [...byTime.values()]
+    .sort((x, y) => x.sentAt.localeCompare(y.sentAt))
+    .slice(-MAX_CONVERSATION_EVENTS);
+  const later = (b.lastMessageAt ?? "") > (a.lastMessageAt ?? "") ? b : a;
+  const sides = new Set([a.direction, b.direction, ...events.map((event) => event.direction)]);
+  return {
+    had_reply: a.had_reply || b.had_reply || (sides.has("sent") && sides.has("received")),
+    ...(later.direction ? { direction: later.direction } : {}),
+    ...(later.lastMessageAt ? { lastMessageAt: later.lastMessageAt } : {}),
+    ...(events.length > 0 ? { events } : {}),
+  };
+}
+
 type ProbeCache = Record<
   string,
   { at: number; had_reply: boolean; direction?: "sent" | "received"; sentAt?: string }
@@ -857,6 +882,10 @@ async function runLinkedInMessageEventsPass(
   persistCache?: (cache: ProbeCache) => Promise<void>,
 ): Promise<Map<string, ConversationProbe>> {
   const out = new Map<string, ConversationProbe>();
+  const record = (counterpart: string, probe: ConversationProbe): void => {
+    const seen = out.get(counterpart);
+    out.set(counterpart, seen ? combineProbes(seen, probe) : probe);
+  };
   const m = recipe.messages;
   const me = m?.messageEvents;
   // No probe configured, or self unresolved (can't attribute senders) → omit all.
@@ -883,7 +912,7 @@ async function runLinkedInMessageEventsPass(
   for (const t of targets) {
     const cached = cache[t.conversationUrn];
     if (cached && cached.at >= t.lastActivityAtMs) {
-      out.set(t.counterpartProfileUrl, {
+      record(t.counterpartProfileUrl, {
         had_reply: cached.had_reply,
         ...(cached.direction ? { direction: cached.direction } : {}),
         ...(cached.sentAt ? { lastMessageAt: cached.sentAt } : {}),
@@ -928,7 +957,7 @@ async function runLinkedInMessageEventsPass(
         // recipe names where. A cached verdict (above) has no page to read.
         const events = extractConversationMessageEvents(json, me, selfId);
         const last = events.at(-1);
-        out.set(t.counterpartProfileUrl, {
+        record(t.counterpartProfileUrl, {
           had_reply: hr,
           ...(last ? { direction: last.direction, lastMessageAt: last.sentAt, events } : {}),
         });
