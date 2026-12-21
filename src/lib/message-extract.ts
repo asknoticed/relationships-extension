@@ -97,6 +97,12 @@ export type MessageEventsConfig = {
   elementsPath: string;
   /** Event-relative path to the sender id (substring-matched against selfId). */
   senderIdPath: string;
+  /**
+   * NT-401 — event-relative path to the time a message was sent (epoch ms or an
+   * ISO string). When present, the probe also returns each message's time and
+   * side. Absent → the probe returns the two-way flag alone.
+   */
+  sentAtPath?: string;
   /** Hard cap on conversations probed per scan (ban-risk guardrail). */
   maxConversations: number;
   /** Jitter window (ms) between per-conversation probe fetches. */
@@ -428,4 +434,46 @@ export function computeHadReplyFromEvents(
   }
   if (!sawSelf && !sawCounterpart) return undefined; // no usable senders → omit
   return sawSelf && sawCounterpart;
+}
+
+/** One message of a conversation: when it was sent and by which side. Never text. */
+export type ConversationMessageEvent = { sentAt: string; direction: "sent" | "received" };
+
+/** A message's sent time as ISO 8601, from epoch ms or a date string; null if unusable. */
+function sentAtIso(value: unknown): string | null {
+  const ms =
+    typeof value === "number"
+      ? value
+      : typeof value === "string" && value.trim() !== ""
+        ? /^\d+$/.test(value.trim())
+          ? Number(value.trim())
+          : Date.parse(value)
+        : Number.NaN;
+  if (!Number.isFinite(ms) || ms <= 0) return null;
+  const date = new Date(ms);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+/**
+ * NT-401 — the messages on a conversation's events page (the page the two-way
+ * probe already fetched): when each was sent and by which side, oldest first.
+ * Reads the sender (as `computeHadReplyFromEvents` does) and the sent time, never
+ * the text. Empty without a `sentAtPath`, an owner id or usable events. Pure.
+ */
+export function extractConversationMessageEvents(
+  eventsPage: unknown,
+  cfg: { elementsPath: string; senderIdPath: string; sentAtPath?: string },
+  selfId: string,
+): ConversationMessageEvent[] {
+  if (selfId === "" || !cfg.sentAtPath) return [];
+  const raw = getByPath(eventsPage, cfg.elementsPath);
+  if (!Array.isArray(raw)) return [];
+  const events: ConversationMessageEvent[] = [];
+  for (const event of raw) {
+    const sender = str(getByPath(event, cfg.senderIdPath));
+    const sentAt = sentAtIso(getByPath(event, cfg.sentAtPath));
+    if (sender === "" || sentAt === null) continue;
+    events.push({ sentAt, direction: sender.includes(selfId) ? "sent" : "received" });
+  }
+  return events.sort((a, b) => a.sentAt.localeCompare(b.sentAt));
 }

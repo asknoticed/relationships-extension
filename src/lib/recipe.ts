@@ -113,6 +113,13 @@ export type ScanMessage = {
    * the text.
    */
   had_reply?: boolean;
+  /**
+   * NT-401 — the conversation's most recent messages as the LinkedIn two-way probe
+   * read them: when each was sent and by which side. Present only for a
+   * conversation probed in this scan under a recipe that names a `sentAtPath`.
+   * Still metadata only: there is no content field here either.
+   */
+  events?: Array<{ sentAt: string; direction: "sent" | "received" }>;
   request_status?: "pending" | "inbox";
 };
 

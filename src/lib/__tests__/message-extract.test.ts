@@ -5,6 +5,7 @@ import {
   extractMessages,
   extractTweetEdges,
   computeHadReplyFromEvents,
+  extractConversationMessageEvents,
   extractConversationEventTargets,
   encodeRestliValue,
   type DmEntriesFieldMap,
@@ -425,5 +426,59 @@ describe("encodeRestliValue", () => {
 
   it("round-trips the real urn exactly", () => {
     expect(decodeURIComponent(encodeRestliValue(REAL_URN))).toBe(REAL_URN);
+  });
+});
+
+// ── NT-401: the same events page also says when each message was sent ─────────
+// With a recipe-served `sentAtPath`, the probe keeps each message's time and
+// side (never its text) so noticed can store the conversation's recent messages.
+describe("extractConversationMessageEvents (NT-401)", () => {
+  const SELF = "ACoAACself";
+  const cfg = { ...eventsCfg, sentAtPath: "deliveredAt" };
+  const timed = (senderUrn: string, deliveredAt: unknown) => ({ ...ev(senderUrn), deliveredAt });
+  const page = (elements: unknown[]) => ({ data: { messengerMessagesByConversation: { elements } } });
+  const self = "urn:li:fsd_profile:ACoAACself";
+  const jane = "urn:li:fsd_profile:ACoAAAjane";
+
+  it("returns each message's time and side, oldest first", () => {
+    const events = extractConversationMessageEvents(
+      page([timed(self, 1757947458642), timed(jane, 1757788200000), timed(self, 1757667600000)]),
+      cfg,
+      SELF,
+    );
+    expect(events).toEqual([
+      { sentAt: "2025-09-12T09:00:00.000Z", direction: "sent" },
+      { sentAt: "2025-09-13T18:30:00.000Z", direction: "received" },
+      { sentAt: "2025-09-15T14:44:18.642Z", direction: "sent" },
+    ]);
+  });
+
+  it("accepts a time given as an ISO string or a numeric string", () => {
+    expect(extractConversationMessageEvents(page([timed(jane, "2025-09-13T18:30:00.000Z")]), cfg, SELF))
+      .toEqual([{ sentAt: "2025-09-13T18:30:00.000Z", direction: "received" }]);
+    expect(extractConversationMessageEvents(page([timed(jane, "1757788200000")]), cfg, SELF))
+      .toEqual([{ sentAt: "2025-09-13T18:30:00.000Z", direction: "received" }]);
+  });
+
+  it("skips a message with no sender or no usable time", () => {
+    const events = extractConversationMessageEvents(
+      page([timed("", 1757788200000), timed(jane, null), timed(jane, "soon"), timed(jane, -5), timed(self, 1757667600000)]),
+      cfg,
+      SELF,
+    );
+    expect(events).toEqual([{ sentAt: "2025-09-12T09:00:00.000Z", direction: "sent" }]);
+  });
+
+  it("returns nothing without a sentAtPath, an owner id or an events array", () => {
+    const elements = [timed(self, 1757667600000)];
+    expect(extractConversationMessageEvents(page(elements), eventsCfg, SELF)).toEqual([]);
+    expect(extractConversationMessageEvents(page(elements), cfg, "")).toEqual([]);
+    expect(extractConversationMessageEvents({}, cfg, SELF)).toEqual([]);
+  });
+
+  it("carries nothing but the time and the side", () => {
+    const events = extractConversationMessageEvents(page([timed(jane, 1757788200000)]), cfg, SELF);
+    expect(Object.keys(events[0]!).sort()).toEqual(["direction", "sentAt"]);
+    expect(JSON.stringify(events)).not.toContain("SECRET");
   });
 });

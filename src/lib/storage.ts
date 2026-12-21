@@ -177,7 +177,10 @@ export type State = {
    * legacy log-everything path. Pruned each pass to conversations still in the
    * summary list, so it stays bounded by the list size.
    */
-  hadReplyByConversation?: Record<string, { at: number; had_reply: boolean }> | null;
+  hadReplyByConversation?: Record<
+    string,
+    { at: number; had_reply: boolean; direction?: "sent" | "received" }
+  > | null;
   /**
    * The last complete X DM walk (metadata only) and its per-conversation marks,
    * bound to the noticed account that produced it. The next X sync reads only
