@@ -126,7 +126,7 @@ export type PendingScan = {
   /** NT-405 — how the connections list was read, applied once noticed confirms. */
   connectionsRead?: { ownerId: string; full: boolean; pages: number };
   /** NT-405 — how much of the history outbox this upload carries. */
-  historySent?: { messages: number; lastSessionAt: number };
+  historySent?: { ownerId: string; messages: number; lastSessionAt: number };
 };
 
 export type SyncRecovery = {

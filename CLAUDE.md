@@ -100,8 +100,9 @@ next request. The rules live in `src/lib/linkedin-history.ts` (no chrome API) an
 - **Any error stops it**: a pause of 1, 3, then 7 days, then off until the recipe's `resumeKey` changes. It never shows
   as a failed sync.
 - **Delivery.** Messages and counts per session wait in `linkedinHistoryOutbox`; the next regular upload carries them
-  (`messages`, `history.sessions`) and `syncConfirmed` drops what it carried. A partial connections read also sends
-  `connectionsTotal` and the `memberHandles` its messages need.
+  (`messages`, `history.sessions`) and `syncConfirmed` drops what it carried, unless it says `messagesSaved: false`.
+  It also carries `connectionsTotal` and the `memberHandles` its messages need. The outbox belongs to one noticed and
+  one LinkedIn account.
 
 **Incremental X DM history (1.6.2).** A complete `scanXMessageHistory` walk returns a `baseline`: its
 metadata-only messages plus per-conversation high-water marks (Chat sequence ids, legacy entry ids, and a

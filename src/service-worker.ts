@@ -61,6 +61,7 @@ import {
   readsConnectionsFromTop,
   refreshHistoryState,
   runHistorySession,
+  type LinkedInHistoryOutbox,
   type LinkedInHistoryState,
 } from "./lib/linkedin-history";
 import { planPhases, assembleScanPayload, type Phase, type ScanExtras } from "./lib/scan-plan";
@@ -111,7 +112,8 @@ type ExternalMessage =
   | { type: "pair"; recipe: ScanRecipe; recipes?: ScanRecipe[]; account: Account }
   | { type: "getOnboardingStatus" }
   | { type: "getCachedScan"; source?: string; accountId?: string }
-  | { type: "syncConfirmed"; source?: string; accountId?: string; scanId?: string }
+  // `messagesSaved: false` (NT-405): connections landed, but the messages must be sent again.
+  | { type: "syncConfirmed"; source?: string; accountId?: string; scanId?: string; messagesSaved?: boolean }
   | { type: "syncFailed"; source: string; accountId: string; scanId: string; reason: "temporary" | "history-incomplete" | "reconnect" | "failed" }
   | { type: "retrySync"; source: string; accountId: string }
   | SessionAvailableRequest
@@ -1365,28 +1367,35 @@ function withLinkedInHistory(
   state: Partial<State>, recipe: ScanRecipe, accountId: string | null,
   payload: Record<string, unknown>, extras: ScanExtras,
 ): Partial<PendingScan> {
-  if (!accountId || !historyConfig(recipe.messages?.history)) return {};
+  if (!accountId || sourceOf(recipe) !== DEFAULT_SOURCE) return {};
+  const enabled = historyConfig(recipe.messages?.history) !== null;
   const connections = payload.connections as ScanConnection[];
   const ownerId = extras.ownerAccount?.memberId;
   const read = ownerId && extras.connectionsRead ? { ownerId, ...extras.connectionsRead } : undefined;
-  const known = state.linkedinConnections;
-  const outbox = state.linkedinHistoryOutbox?.accountKey === accountId ? state.linkedinHistoryOutbox : null;
+  const outbox = state.linkedinHistoryOutbox?.accountKey === accountId && state.linkedinHistoryOutbox.ownerId === ownerId
+    ? state.linkedinHistoryOutbox : null;
+  // Turned off since: what was already read is still delivered.
+  if (!enabled && read?.full !== false && !outbox?.messages.length && !outbox?.sessions.length) return {};
+  // A partial read only happens with a known list for this account and owner.
+  const members = {
+    ...(read?.full === false ? state.linkedinConnections?.members : {}),
+    ...connectionMembers(connections),
+  };
+  const total = Math.max(connections.length, Object.keys(members).length);
   const messages = [...(payload.messages as ScanMessage[]), ...(outbox?.messages ?? [])];
-  const added: Partial<PendingScan> = {
+  return {
+    count: total,
     payload: {
       ...payload,
       messages,
+      // Always sent: it also tells noticed that these rows are not repeated.
+      connectionsTotal: total,
+      memberHandles: counterpartHandles(messages, members),
       ...(outbox?.sessions.length ? { history: { sessions: outbox.sessions } } : {}),
     },
     ...(read ? { connectionsRead: read } : {}),
-    ...(outbox ? { historySent: { messages: outbox.messages.length, lastSessionAt: outbox.sessions.at(-1)?.startedAt ?? 0 } } : {}),
+    ...(outbox ? { historySent: { ownerId: outbox.ownerId, messages: outbox.messages.length, lastSessionAt: outbox.sessions.at(-1)?.startedAt ?? 0 } } : {}),
   };
-  if (read && !read.full && known) {
-    const total = Object.keys({ ...known.members, ...connectionMembers(connections) }).length;
-    added.count = total;
-    added.payload = { ...added.payload, connectionsTotal: total, memberHandles: counterpartHandles(messages, known) };
-  }
-  return added;
 }
 
 /** Persist the finished scan, hand off, and tear down the keepalive tick. */
@@ -1715,11 +1724,11 @@ async function autoScanGrantedSources(): Promise<void> {
 // ── Older LinkedIn conversations (NT-405) ───────────────────────────────────
 
 /** Once noticed has an upload: drop what it carried and note the connections it now has. */
-async function confirmLinkedInHistory(state: Partial<State>, pending: PendingScan, confirmedAt: number): Promise<void> {
+async function confirmLinkedInHistory(state: Partial<State>, pending: PendingScan, confirmedAt: number, messagesSaved: boolean): Promise<void> {
   const accountId = pending.accountKey ?? null;
   const { historySent, connectionsRead } = pending;
   const outbox = state.linkedinHistoryOutbox;
-  if (historySent && outbox && outbox.accountKey === accountId) {
+  if (messagesSaved && historySent && outbox && outbox.accountKey === accountId && outbox.ownerId === historySent.ownerId) {
     await setState({ linkedinHistoryOutbox: {
       ...outbox,
       messages: outbox.messages.slice(historySent.messages),
@@ -1730,10 +1739,22 @@ async function confirmLinkedInHistory(state: Partial<State>, pending: PendingSca
   const known = confirmConnections(
     state.linkedinConnections, { accountKey: accountId, ...connectionsRead },
     pending.payload.connections as ScanConnection[], confirmedAt,
+    state.lastScanBySource?.[DEFAULT_SOURCE]?.count,
   );
   // Storage full: the next sync reads the whole list again.
   await setState({ linkedinConnections: known })
     .catch(() => setState({ linkedinConnections: null })).catch(() => undefined);
+}
+
+/**
+ * What waits for the next upload from this LinkedIn account. Another account's
+ * leftovers are dropped: its history starts over if it signs in again, so it
+ * reads them again then.
+ */
+function outboxFor(state: Partial<State>, { accountKey, ownerId }: LinkedInHistoryState): LinkedInHistoryOutbox {
+  const outbox = state.linkedinHistoryOutbox;
+  return outbox?.accountKey === accountKey && outbox.ownerId === ownerId
+    ? outbox : { accountKey, ownerId, messages: [], sessions: [] };
 }
 
 /** The session must stop now, without counting as a LinkedIn error. */
@@ -1756,7 +1777,10 @@ async function historyContext(state: Partial<State>) {
   if (!known || known.accountKey !== accountId || state.testMode) return null;
   if (state.scanInProgress || state.scanQueue?.length) return null;
   if (state.scanFailures?.[DEFAULT_SOURCE] || state.syncRecovery?.[DEFAULT_SOURCE] || state.pendingScans?.[DEFAULT_SOURCE]) return null;
-  if (!state.lastScanBySource?.[DEFAULT_SOURCE] || scanDue(state, DEFAULT_SOURCE)) return null;
+  // The last sync that was tried must be the one noticed confirmed: LinkedIn
+  // may have refused a later one without a stored failure.
+  const confirmed = state.lastScanBySource?.[DEFAULT_SOURCE]?.at;
+  if (!confirmed || (state.lastScanAttemptBySource?.[DEFAULT_SOURCE] ?? 0) > confirmed || scanDue(state, DEFAULT_SOURCE)) return null;
   if (!(await grantedSources({ [DEFAULT_SOURCE]: recipe })).length) return null;
   return { recipe, config, events, fieldMap, accountId, known };
 }
@@ -1781,21 +1805,18 @@ export async function driveLinkedInHistory(
     const save = (next: LinkedInHistoryState, found?: ScanMessage) => withAccountStateMutation(async () => {
       const current = await getState();
       if (accountKey(current.account) !== next.accountKey) throw new HistoryYield();
-      const outbox = current.linkedinHistoryOutbox?.accountKey === next.accountKey
-        ? current.linkedinHistoryOutbox : { accountKey: next.accountKey, messages: [], sessions: [] };
+      const outbox = outboxFor(current, next);
       await setState({
         linkedinHistory: next,
         ...(found ? { linkedinHistoryOutbox: { ...outbox, messages: [...outbox.messages, found] } } : {}),
       });
       history = next;
     });
-    const close = (error?: string) => withAccountStateMutation(async () => {
+    const close = (outcome: Parameters<typeof closeHistorySession>[2]) => withAccountStateMutation(async () => {
       const current = await getState();
       if (!current.linkedinHistory || accountKey(current.account) !== current.linkedinHistory.accountKey) return;
-      const closed = closeHistorySession(current.linkedinHistory, now(), error);
-      const accountId = closed.state.accountKey;
-      const outbox = current.linkedinHistoryOutbox?.accountKey === accountId
-        ? current.linkedinHistoryOutbox : { accountKey: accountId, messages: [], sessions: [] };
+      const closed = closeHistorySession(current.linkedinHistory, now(), outcome);
+      const outbox = outboxFor(current, closed.state);
       await setState({
         linkedinHistory: closed.state,
         ...(closed.report ? { linkedinHistoryOutbox: { ...outbox, sessions: appendReport(outbox.sessions, closed.report) } } : {}),
@@ -1810,7 +1831,7 @@ export async function driveLinkedInHistory(
       const enabled = historyConfig(recipesOf(state)[DEFAULT_SOURCE]?.messages?.history);
       const idle = now() - (history?.lastRequestAt ?? history?.session?.startedAt ?? 0);
       if (!history?.session) void chrome.alarms.clear(HISTORY_TICK_ALARM);
-      else if (!enabled || idle >= HISTORY_SESSION_IDLE_MS || idle < 0) await close();
+      else if (!enabled || idle >= HISTORY_SESSION_IDLE_MS || idle < 0) await close("abandoned");
       return;
     }
     const { recipe, config, events, fieldMap, accountId, known } = context;
@@ -1819,7 +1840,7 @@ export async function driveLinkedInHistory(
 
     let ready = historyReadiness(history, known, config, SCAN_PERIOD_MS, now());
     if (ready?.action === "close") {
-      await close();
+      await close("abandoned");
       ready = historyReadiness(history, known, config, SCAN_PERIOD_MS, now());
     }
     if (!ready || ready.action === "close" || (ready.action === "start" && !deps.mayStart)) {
@@ -1830,7 +1851,7 @@ export async function driveLinkedInHistory(
     const signedIn = await isSignedIn(recipe);
     const headers = signedIn === false ? null : await buildCsrfHeaders(recipe);
     if (!headers) {
-      if (history?.session) await close("signed_out");
+      if (history?.session) await close({ error: "signed_out" });
       return;
     }
     if (ready.action === "start") {
@@ -1859,7 +1880,7 @@ export async function driveLinkedInHistory(
     try {
       const open = history!;
       if (open.session!.requests >= open.session!.budget) {
-        await close();
+        await close("completed");
         return;
       }
       // Without a rotation handler a re-issued session cookie stops the run.
@@ -1871,17 +1892,13 @@ export async function driveLinkedInHistory(
       await save({ ...open, lastRequestAt: now(), session: { ...open.session!, requests: open.session!.requests + 1 } });
       const owner = await readSourceOwner(recipe, headers, bound.fetch);
       if (owner.memberId !== known.ownerId) {
-        await close();
+        await close("abandoned");
         return;
       }
       await runHistorySession({
         config, events, fieldMap, state: history!, assertAllowed, save, now,
         sleep: deps.sleep ?? realSleep,
         random: deps.random,
-        alreadyRead: (urn, at) => {
-          const verdict = state.hadReplyByConversation?.[urn];
-          return verdict?.sentAt !== undefined && verdict.at >= at;
-        },
         fetchJson: async (path) => {
           const response = await bound.fetch(recipe.targetOrigin + path, { credentials: "include", headers }).catch((error) => {
             if (error instanceof SourceAccountError) throw error;
@@ -1891,12 +1908,12 @@ export async function driveLinkedInHistory(
           return response.json().catch(() => { throw new HistoryError("json"); });
         },
       });
-      await close();
+      await close("completed");
     } catch (error) {
       if (error instanceof HistoryYield) return;
       if (error instanceof SourceAccountError && error.reason === "changed") return;
-      await close(error instanceof HistoryError ? error.code
-        : error instanceof SourceAccountError ? `account_${error.reason}` : "unexpected");
+      await close({ error: error instanceof HistoryError ? error.code
+        : error instanceof SourceAccountError ? `account_${error.reason}` : "unexpected" });
     }
   } catch (error) {
     if (!(error instanceof HistoryYield)) throw error;
@@ -2525,7 +2542,7 @@ async function handleExternal(
           syncTabId: null,
           syncTabIds,
         });
-        await confirmLinkedInHistory(state, pending, confirmedAt);
+        await confirmLinkedInHistory(state, pending, confirmedAt, message.messagesSaved !== false);
         return { tabId };
       });
       if (confirmed?.tabId != null) await chrome.tabs.remove(confirmed.tabId).catch(() => {});

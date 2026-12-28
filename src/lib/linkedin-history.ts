@@ -33,6 +33,10 @@ const MIN_SESSION_REQUESTS = 3;
 const PAUSE_DAYS = [1, 3, 7];
 /** An interrupted session continues within this long of its last request, else it ends. */
 export const HISTORY_SESSION_IDLE_MS = 60 * 60 * 1000;
+/** This many conversations in a row without a usable message means the answer's shape changed. */
+const MAX_UNREADABLE = 3;
+/** A whole read this much smaller than the last known size was cut short. */
+const SHORT_READ = 0.9;
 /** Sessions kept for monitoring until an upload carries them. */
 const MAX_SESSION_REPORTS = 60;
 
@@ -92,7 +96,11 @@ export type LinkedInHistoryState = {
   /** The day limit that ended the list, when it was not the end of the inbox. */
   stoppedAtDays?: number;
   finished: boolean;
+  /** Oldest activity on the last list page: the next page must reach further back. */
+  listOldest?: number;
   queue: HistoryTarget[];
+  /** Conversations in a row that answered without one usable message. */
+  unreadable?: HistoryTarget[];
   /** The open session. */
   session: { startedAt: number; budget: number; requests: number; listPages: number; conversations: number } | null;
   lastRequestAt: number | null;
@@ -106,6 +114,8 @@ export type LinkedInHistoryState = {
 /** What history reads and has not yet uploaded. The next sync carries it. */
 export type LinkedInHistoryOutbox = {
   accountKey: string;
+  /** The LinkedIn account the messages were read from. */
+  ownerId: string;
   messages: ScanMessage[];
   sessions: HistorySessionReport[];
 };
@@ -210,11 +220,13 @@ export function connectionMembers(connections: ScanConnection[]): Record<string,
 }
 
 /** The handles a partial upload would otherwise lack: noticed links a message by member id through them. */
-export function counterpartHandles(messages: ScanMessage[], known: KnownConnections): Record<string, string> {
+export function counterpartHandles(
+  messages: ScanMessage[], members: Record<string, string>,
+): Record<string, string> {
   const handles: Record<string, string> = {};
   for (const message of messages) {
     const id = message.counterpartProfileUrl.split(/[?#]/)[0]!.replace(/\/+$/, "").split("/").pop() ?? "";
-    if (id && Object.hasOwn(known.members, id)) handles[id] = known.members[id]!;
+    if (id && Object.hasOwn(members, id)) handles[id] = members[id]!;
   }
   return handles;
 }
@@ -241,10 +253,17 @@ export function confirmConnections(
   read: { accountKey: string; ownerId: string; full: boolean; pages: number },
   connections: ScanConnection[],
   confirmedAt: number,
+  /** The network's size at the previous sync, when there was one. */
+  expected = 0,
 ): KnownConnections | null {
   const { accountKey, ownerId, full, pages } = read;
   const same = prior?.accountKey === accountKey && prior.ownerId === ownerId ? prior : null;
   const members = connectionMembers(connections);
+  // LinkedIn can end the list early. Such a read counts as neither whole nor a
+  // reason to forget people, so the next sync that is due a whole read does it.
+  if (full && connections.length < expected * SHORT_READ) {
+    return same && { ...same, members: { ...same.members, ...members } };
+  }
   if (full) {
     return { accountKey, ownerId, members, fullAt: confirmedAt, fullPages: pages, credit: same?.credit ?? 0 };
   }
@@ -283,34 +302,37 @@ function counterpartOf(
 /** One list page → the 1:1 conversations on it within the limit, and where to go next. */
 function readListPage(
   json: unknown, state: LinkedInHistoryState, config: HistoryConfig, fieldMap: ParticipantConversationsFieldMap,
-  since: number, alreadyRead: (urn: string, at: number) => boolean, urnPath: string,
-): Pick<LinkedInHistoryState, "cursor" | "listDone" | "stoppedAtDays" | "queue"> {
+  since: number, urnPath: string,
+): Pick<LinkedInHistoryState, "cursor" | "listDone" | "listOldest" | "stoppedAtDays" | "queue"> {
   const elements = getByPath(json, config.elementsPath);
   if (!Array.isArray(elements)) throw new HistoryError("list_shape");
   const queued = new Set(state.queue.map((target) => target.urn));
   const queue = [...state.queue];
   let reachedLimit = false;
   let usable = 0;
+  let listOldest = Infinity;
   for (const element of elements) {
     const at = Number(getByPath(element, fieldMap.lastActivityAtPath));
     const urn = getByPath(element, urnPath);
     if (!Number.isFinite(at) || at <= 0 || !text(urn)) continue;
     usable += 1;
+    listOldest = Math.min(listOldest, at);
     if (at < since) { reachedLimit = true; continue; }
     if (fieldMap.groupChatPath && getByPath(element, fieldMap.groupChatPath) === true) continue; // 1:1 only
     const counterpart = counterpartOf(element, fieldMap, config, state.ownerId);
-    if (!counterpart || queued.has(urn) || alreadyRead(urn, at)) continue;
+    if (!counterpart || queued.has(urn)) continue;
     queued.add(urn);
     queue.push({ urn, counterpart: counterpart.handle, at, first: counterpart.first });
   }
   // A page of conversations none of which can be read means the shape changed.
   if (elements.length > 0 && usable === 0) throw new HistoryError("list_shape");
+  // An expired token can answer with the first page again.
+  if (usable > 0 && state.listOldest !== undefined && listOldest >= state.listOldest) throw new HistoryError("list_loop");
   // Keep this page's own token, so a longer limit later can continue from here.
   if (reachedLimit) return { cursor: state.cursor, listDone: true, stoppedAtDays: config.sinceDays, queue };
   const next = getByPath(json, config.nextCursorPath);
   if (elements.length === 0 || !text(next)) return { cursor: state.cursor, listDone: true, queue };
-  if (next === state.cursor) throw new HistoryError("list_loop");
-  return { cursor: next, listDone: false, queue };
+  return { cursor: next, listDone: false, listOldest, queue };
 }
 
 export type HistorySessionDeps = {
@@ -322,8 +344,6 @@ export type HistorySessionDeps = {
   fetchJson: (path: string) => Promise<unknown>;
   /** Throws when the session must stop without counting as an error. */
   assertAllowed: () => Promise<void>;
-  /** A conversation a normal sync already read at this activity time. */
-  alreadyRead: (urn: string, at: number) => boolean;
   /** Persist progress, with the messages the last request found. */
   save: (state: LinkedInHistoryState, found?: ScanMessage) => Promise<void>;
   sleep: (ms: number) => Promise<void>;
@@ -369,7 +389,7 @@ export async function runHistorySession(deps: HistorySessionDeps): Promise<Linke
         .replaceAll("{self}", state.ownerId)
         .replaceAll("{now}", String(now()))
         .replaceAll("{cursor}", encodeRestliValue(state.cursor ?? "")));
-      state = { ...state, ...readListPage(json, state, config, fieldMap, since, deps.alreadyRead, events.conversationUrnPath) };
+      state = { ...state, ...readListPage(json, state, config, fieldMap, since, events.conversationUrnPath) };
       await save(state);
       continue;
     }
@@ -379,13 +399,23 @@ export async function runHistorySession(deps: HistorySessionDeps): Promise<Linke
       .replaceAll("{self}", state.ownerId));
     if (!Array.isArray(getByPath(json, events.elementsPath))) throw new HistoryError("messages_shape");
     const hadReply = computeHadReplyFromEvents(json, events, state.ownerId);
-    const messages = extractConversationMessageEvents(json, events, state.ownerId)
-      .filter((message) => Date.parse(message.sentAt) >= since);
+    const queue = state.queue.filter((candidate) => candidate !== target);
+    const read = extractConversationMessageEvents(json, events, state.ownerId);
+    // One odd conversation is skipped. Several in a row go back to the end of
+    // the queue and stop the session, so nobody is marked read by mistake.
+    const unreadable = read.length === 0 ? [...(state.unreadable ?? []), target] : [];
+    if (unreadable.length >= MAX_UNREADABLE) {
+      state = { ...state, queue: [...queue, ...unreadable], unreadable: [] };
+      await save(state);
+      throw new HistoryError("messages_shape");
+    }
+    const messages = read.filter((message) => Date.parse(message.sentAt) >= since);
     const last = messages.at(-1);
     const oldest = messages[0]?.sentAt;
     state = {
       ...state,
-      queue: state.queue.filter((candidate) => candidate !== target),
+      queue,
+      unreadable,
       session: { ...state.session!, conversations: state.session!.conversations + 1 },
       ...(oldest && (!state.oldest || oldest < state.oldest) ? { oldest } : {}),
     };
@@ -399,13 +429,17 @@ export async function runHistorySession(deps: HistorySessionDeps): Promise<Linke
   }
 }
 
-/** Close the open session, after an error or not, and describe it in counts. */
+/**
+ * Close the open session and describe it in counts. Only a session that ran to
+ * its end clears earlier errors; an abandoned one leaves them as they were.
+ */
 export function closeHistorySession(
-  state: LinkedInHistoryState, now: number, error?: string,
+  state: LinkedInHistoryState, now: number, outcome: "completed" | "abandoned" | { error: string },
 ): { state: LinkedInHistoryState; report: HistorySessionReport | null } {
   const session = state.session;
   if (!session) return { state, report: null };
-  const failures = error ? state.failures + 1 : 0;
+  const error = typeof outcome === "object" ? outcome.error : undefined;
+  const failures = error ? state.failures + 1 : outcome === "completed" ? 0 : state.failures;
   const pauseDays = PAUSE_DAYS[failures - 1];
   const off = error !== undefined && pauseDays === undefined;
   const { budget: _budget, ...counts } = session;

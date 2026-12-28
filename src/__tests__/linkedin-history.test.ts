@@ -189,11 +189,12 @@ describe("history rules", () => {
     let state: LinkedInHistoryState = newHistoryState("a", SELF, "k1");
     const session = { startedAt: 0, budget: 8, requests: 2, listPages: 1, conversations: 0 };
     for (const days of [1, 3, 7]) {
-      state = closeHistorySession({ ...state, session }, 100, "http_429").state;
+      state = closeHistorySession({ ...state, session }, 100, { error: "http_429" }).state;
       expect(state).toMatchObject({ off: false, pausedUntil: 100 + days * DAY, session: null });
     }
-    expect(closeHistorySession({ ...state, session }, 100).state).toMatchObject({ failures: 0, pausedUntil: null });
-    const off = closeHistorySession({ ...state, session }, 100, "http_429");
+    expect(closeHistorySession({ ...state, session }, 100, "abandoned").state).toMatchObject({ failures: 3 });
+    expect(closeHistorySession({ ...state, session }, 100, "completed").state).toMatchObject({ failures: 0, pausedUntil: null });
+    const off = closeHistorySession({ ...state, session }, 100, { error: "http_429" });
     expect(off.state).toMatchObject({ off: true, pausedUntil: null });
     expect(off.report).toMatchObject({ off: true, error: "http_429" });
     expect(historyReadiness(off.state, known(6_300), config, SYNC_EVERY, 90 * DAY)).toBeNull();
@@ -206,7 +207,7 @@ describe("connections list", () => {
   it("is read whole first, then only down to the first known person, and whole again after two weeks", async () => {
     const first = await sync();
     expect(first.payload.connections).toHaveLength(60);
-    expect(first.payload.connectionsTotal).toBeUndefined();
+    expect(first.payload.connectionsTotal).toBe(60);
     const whole = network.paths("/connections").length;
     await confirm();
 
@@ -239,6 +240,46 @@ describe("connections list", () => {
     expect(again.payload.connections.map((c: { externalId: string }) => c.externalId)).toContain(urnOf("new1"));
   });
 
+  it("a whole read LinkedIn cut short forgets nobody and is tried again", async () => {
+    await ready();
+    const before = (await stored()).linkedinConnections;
+    clock.now += 14 * DAY;
+    const all = network.connections;
+    network.connections = all.slice(0, 5);
+    await sync(); await confirm();
+    expect((await stored()).linkedinConnections).toMatchObject({ fullAt: before.fullAt, fullPages: before.fullPages, members: before.members });
+    network.connections = all;
+    network.requests = [];
+    clock.now += 3 * DAY;
+    expect((await sync()).payload.connections).toHaveLength(60);
+  });
+
+  it("names the whole size when the block is removed after a partial read", async () => {
+    await ready();
+    const state = await stored();
+    clock.now += 3 * DAY;
+    // The scan stops after its connections; a pair without the block lands; it resumes.
+    await sw.runScan(SOURCE, { ...deps(), jitter: () => 0, fetchImpl: (async (input: string) => {
+      const path = new URL(input).pathname;
+      if (path === "/recent") throw new TypeError("stopped");
+      return network.fetch(input);
+    }) as unknown as typeof fetch }).catch(() => undefined);
+    await chrome().storage.local.set({ recipe: plainRecipe, recipes: { [SOURCE]: plainRecipe } });
+    await sw.continueScan({ ...deps(), jitter: () => 0 });
+    const upload = (await stored()).pendingScans[SOURCE];
+    expect(upload.payload.connections).toHaveLength(2);
+    expect(upload.payload.connectionsTotal).toBe(Object.keys(state.linkedinConnections.members).length);
+  });
+
+  it("sends a renamed person's current handle", async () => {
+    await ready();
+    await drive();
+    network.respond = (path) => path.startsWith("/connections?start=0")
+      ? new Response(JSON.stringify({ elements: [{ ...person("p0"), handle: "renamed" }, person("p1")] })) : undefined;
+    clock.now += 3 * DAY;
+    expect((await sync()).payload.memberHandles).toMatchObject({ ACoAAp0: "renamed", ACoAAp1: "p1" });
+  });
+
   it("is read whole on every sync once history is finished or turned off", async () => {
     await ready();
     const { linkedinConnections } = await stored();
@@ -249,7 +290,6 @@ describe("connections list", () => {
       network.requests = [];
       const result = await sync();
       expect(result.payload.connections).toHaveLength(60);
-      expect(result.payload.connectionsTotal).toBeUndefined();
     }
   });
 });
@@ -368,14 +408,79 @@ describe("a session", () => {
     expect((await stored()).linkedinHistory.finished).toBe(true);
   });
 
-  it("does not read a chat a regular sync already read", async () => {
+  it("treats several chats in a row without a usable message as a changed answer, and keeps them", async () => {
     await ready();
-    await chrome().storage.local.set({ hadReplyByConversation: {
-      "urn:chat:p0": { at: network.older[0]!.at, had_reply: true, sentAt: new Date(network.older[0]!.at).toISOString() },
-      "urn:chat:p1": { at: network.older[1]!.at, had_reply: true },
-    } });
+    network.respond = (path) => path.startsWith("/messages")
+      ? new Response(JSON.stringify({ messages: [{ from: SELF, movedSentAt: 1 }] })) : undefined;
     await drive();
-    expect(network.paths("/messages")[0]).toContain("p1");
+    const { linkedinHistory, linkedinHistoryOutbox } = await stored();
+    expect(network.paths("/messages")).toHaveLength(3);
+    expect(linkedinHistoryOutbox.sessions[0].error).toBe("messages_shape");
+    expect(linkedinHistory.queue).toHaveLength(20);
+  });
+
+  it("one unreadable chat is skipped", async () => {
+    await ready();
+    network.respond = (path) => path.startsWith("/messages") && path.endsWith("p0")
+      ? new Response(JSON.stringify({ messages: [] })) : undefined;
+    await drive();
+    const { linkedinHistoryOutbox } = await stored();
+    expect(linkedinHistoryOutbox.sessions[0].error).toBeUndefined();
+    expect(linkedinHistoryOutbox.messages).toHaveLength(4);
+  });
+
+  it("stops when an old list token answers with a page that goes no further back", async () => {
+    network.older = network.older.map((chat) => ({ ...chat, group: true }));
+    await ready();
+    const first = network.older.slice(0, 20);
+    network.respond = (path) => {
+      if (!path.includes("cursor=")) return undefined;
+      return new Response(JSON.stringify({ older: { next: "again", elements: first.map((chat) => ({
+        urn: `urn:chat:${chat.id}`, at: chat.at, group: true, people: [] })) } }));
+    };
+    await drive();
+    expect((await stored()).linkedinHistoryOutbox.sessions[0].error).toBe("list_loop");
+  });
+
+  it("keeps the messages for the next sync when noticed could not save them", async () => {
+    await ready();
+    await drive();
+    clock.now += 3 * DAY;
+    const upload = await sync();
+    await send({ type: "syncConfirmed", source: SOURCE, accountId: account.id, scanId: upload.id, messagesSaved: false });
+    expect((await stored()).linkedinHistoryOutbox.messages).toHaveLength(5);
+    clock.now += 3 * DAY;
+    expect((await sync()).payload.messages).toHaveLength(5);
+  });
+
+  it("delivers what was already read after the block is removed", async () => {
+    await ready();
+    await drive();
+    await chrome().storage.local.set({ recipe: plainRecipe, recipes: { [SOURCE]: plainRecipe } });
+    clock.now += 3 * DAY;
+    expect((await sync()).payload.messages).toHaveLength(5);
+    await confirm();
+    clock.now += 3 * DAY;
+    expect((await sync()).payload).not.toHaveProperty("history");
+  });
+
+  it("never uploads one LinkedIn account's chats under another", async () => {
+    await ready();
+    await drive();
+    network.owner = "ACoAAother";
+    clock.now += 3 * DAY;
+    const upload = await sync();
+    expect(upload.payload.ownerAccount.memberId).toBe("ACoAAother");
+    expect(upload.payload.messages).toHaveLength(0);
+    expect(upload.payload.connections).toHaveLength(60);
+  });
+
+  it("does not start after a sync LinkedIn refused, even with no stored failure", async () => {
+    await ready();
+    await chrome().storage.local.set({ lastScanAttemptBySource: { [SOURCE]: clock.now + 1_000 } });
+    clock.now += HOUR;
+    await drive();
+    expect(network.requests).toHaveLength(0);
   });
 
   it("sends nothing to another LinkedIn account beyond asking who is signed in", async () => {
