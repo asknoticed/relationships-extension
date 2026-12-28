@@ -6,7 +6,7 @@ release (see [PUBLISHING.md](./PUBLISHING.md)).
 ## Package
 
 The release zip of the version live in the Chrome Web Store, unchanged:
-`noticed-relationships-1.7.0.zip` from the [v1.7.0 release](https://github.com/asknoticed/relationships-extension/releases/tag/v1.7.0).
+`noticed-relationships-1.8.0.zip` from the [v1.8.0 release](https://github.com/asknoticed/relationships-extension/releases/tag/v1.8.0).
 
 ## Availability
 
