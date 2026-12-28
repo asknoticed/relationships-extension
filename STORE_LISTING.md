@@ -1,5 +1,8 @@
 # Chrome Web Store submission kit — noticed Relationships v1.0.0
 
+> Written for 1.0.0, before the extension read message details and X. Don't copy its privacy
+> claims into a listing; the current ones are in [STORE_LISTING_EDGE.md](./STORE_LISTING_EDGE.md).
+
 Everything to paste into the Developer Dashboard for the **first** (manual) submission. After this,
 releases auto-publish — see [PUBLISHING.md](./PUBLISHING.md).
 

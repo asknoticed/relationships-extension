@@ -7,7 +7,7 @@ name: release
 #   3. workflow_dispatch with a tag — manual recovery lever (re-release an existing
 #      tag from the Actions UI if a run failed after the tag was created).
 # Either way: tests -> deterministic build -> zip -> SHA-256 -> GitHub Release with
-# the .zip + hash attached -> publish to the Chrome Web Store.
+# the .zip + hash attached -> publish to the Chrome Web Store and Edge Add-ons.
 on:
   push:
     tags:
@@ -84,7 +84,7 @@ jobs:
 
             Verify the download: `shasum -a 256 -c SHA256SUMS.txt`.
             Verify the reproducible content: `npm ci && node build.mjs && node scripts/hash-artifact.mjs`.
-            The same `${{ steps.pkg.outputs.zip }}` is what's uploaded to the Chrome Web Store.
+            The same `${{ steps.pkg.outputs.zip }}` is what's uploaded to the Chrome Web Store and Microsoft Edge Add-ons.
           files: |
             ${{ steps.pkg.outputs.zip }}
             noticed-relationships.zip
@@ -105,3 +105,15 @@ jobs:
           publish: true
         env:
           CHROME_EXTENSION_ID: ${{ secrets.CHROME_EXTENSION_ID }}
+
+      # The same zip goes to Microsoft Edge Add-ons. No-ops until the three secrets
+      # are set (see PUBLISHING.md); the first version is uploaded by hand. Runs even
+      # when the Chrome upload failed, because the stores are independent.
+      - name: Publish to Microsoft Edge Add-ons
+        if: ${{ !cancelled() && steps.pkg.outcome == 'success' && env.EDGE_PRODUCT_ID != '' }}
+        run: bash scripts/publish-edge.sh "$ZIP"
+        env:
+          ZIP: ${{ steps.pkg.outputs.zip }}
+          EDGE_PRODUCT_ID: ${{ secrets.EDGE_PRODUCT_ID }}
+          EDGE_CLIENT_ID: ${{ secrets.EDGE_CLIENT_ID }}
+          EDGE_API_KEY: ${{ secrets.EDGE_API_KEY }}
