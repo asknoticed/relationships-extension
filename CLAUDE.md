@@ -55,7 +55,8 @@ harness swaps the global `chrome`):
 - `action.onClicked` — the toolbar button (there is no popup): restores withheld site access, then
   focuses or opens noticed's `/connectors` page (`openConnectionPage`).
 - `onAlarm` — every six hours, syncs each granted network that `scanDue` says is due: three days
-  after its own last confirmed sync, and never within 24 hours of its last attempt.
+  after its own last confirmed sync, and never within 24 hours of its last attempt. Then it may start the
+  day's older-conversations session (below).
 
 `runScan` composes the pure libs: `cookies.ts` (read the session cookie → CSRF header) → `fetch-engine.ts`
 (`scanConnections`: paced, jittered, page-capped pagination; test mode caps to 2 requests) → `recipe.ts`
@@ -81,6 +82,27 @@ says who wrote last, which the conversations list only guesses from the unread c
 that reuse a cached verdict, so noticed keeps one row for that message. A scan carries at most the 20 most
 recent messages of a conversation. Without a
 `sentAtPath` the scan is unchanged.
+
+**Older LinkedIn conversations (1.8.0, NT-405).** Off unless the recipe carries `messages.history`, which noticed
+serves only to the people it chooses; without the block nothing changes, and removing it stops a session before its
+next request. The rules live in `src/lib/linkedin-history.ts` (no chrome API) and `driveLinkedInHistory` runs them.
+- **A session a day.** The six-hourly check starts one when LinkedIn's last sync is confirmed and nothing is running,
+  due, pending or failed, and 24 hours after the last session's last request. It pages the conversations list (at most
+  2 pages) and reads each 1:1 conversation's newest messages through the `messageEvents` page: time and side, never
+  text. First-degree connections first, newest first, back to `sinceDays`.
+- **Paid for by the connections list.** With the block, a sync reads that list only down to the first person noticed
+  already has (`linkedinConnections`, updated when an upload is confirmed) and whole every two weeks. A session spends
+  at most what that frees per day, never more than was saved so far, and never over 50 requests, every request counted.
+  Once everything is read, or history is off, the list is read whole on every sync again.
+- **Saved after every request.** `linkedinHistory` holds the list cursor, the queue and the open session. The
+  `history-tick` alarm continues a session after a worker teardown for up to an hour; later, the next day's session
+  continues from the saved position.
+- **Any error stops it**: a pause of 1, 3, then 7 days, then off until the recipe's `resumeKey` changes. It never shows
+  as a failed sync.
+- **Delivery.** Messages and counts per session wait in `linkedinHistoryOutbox`; the next regular upload carries them
+  (`messages`, `history.sessions`) and `syncConfirmed` drops what it carried, unless it says `messagesSaved: false`.
+  It also carries `connectionsTotal` and the `memberHandles` its messages need. The outbox belongs to one noticed and
+  one LinkedIn account.
 
 **Incremental X DM history (1.6.2).** A complete `scanXMessageHistory` walk returns a `baseline`: its
 metadata-only messages plus per-conversation high-water marks (Chat sequence ids, legacy entry ids, and a

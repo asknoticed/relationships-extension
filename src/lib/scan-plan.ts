@@ -24,6 +24,8 @@ export type ScanExtras = {
   tweetEdges?: XTweetEdgeRow[];
   /** X public profiles seen outside the follow lists (DM counterparts). */
   xProfiles?: XProfile[];
+  /** NT-405 — whether the connections list was read whole, and in how many pages. */
+  connectionsRead?: { full: boolean; pages: number };
 };
 
 /** One step of a scan: a connection list to walk, or the messages pass. */

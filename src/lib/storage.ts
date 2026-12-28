@@ -1,6 +1,7 @@
 import type { XHistoryConfig, XHistoryCheckpoint, XHistoryBaseline } from "./x-message-history";
 import type { ScanConnection, ScanMessage } from "./recipe";
 import type { XProfile, XUserFieldMap } from "./x-profile";
+import type { HistoryConfig, KnownConnections, LinkedInHistoryOutbox, LinkedInHistoryState } from "./linkedin-history";
 import type { AnyMessageFieldMap, MessageEventsConfig, TweetEdgesFieldMap } from "./message-extract";
 
 /** A "messages" pass appended after the connection pass(es). Metadata only. */
@@ -27,6 +28,8 @@ export type MessagesTarget = {
    * recipes / sources without it (loose by design — old recipes still parse).
    */
   messageEvents?: MessageEventsConfig;
+  /** NT-405 — read older conversations, a few a day. Only for people noticed chooses. */
+  history?: HistoryConfig;
 };
 
 /** Recipe shape the orchestrator needs. Site specifics live here, never in code. */
@@ -120,6 +123,10 @@ export type PendingScan = {
   count: number;
   /** Identity key of the noticed account that produced this payload. */
   accountKey?: string | null;
+  /** NT-405 — how the connections list was read, applied once noticed confirms. */
+  connectionsRead?: { ownerId: string; full: boolean; pages: number };
+  /** NT-405 — how much of the history outbox this upload carries. */
+  historySent?: { ownerId: string; messages: number; lastSessionAt: number };
 };
 
 export type SyncRecovery = {
@@ -187,6 +194,10 @@ export type State = {
    * pages newer than the marks and still uploads the full history.
    */
   xHistoryBaseline?: (XHistoryBaseline & { accountKey: string }) | null;
+  /** NT-405 — how far back the older LinkedIn conversations have been read. */
+  linkedinHistory?: LinkedInHistoryState | null;
+  linkedinHistoryOutbox?: LinkedInHistoryOutbox | null;
+  linkedinConnections?: KnownConnections | null;
   needs: Needs;
   testMode?: boolean;
   // ── Checkpoint-and-resume scan state (MV3 resilience) ─────────────────────
@@ -206,7 +217,7 @@ export type State = {
   /** Items accumulated so far for the CURRENT phase. */
   scanItems?: unknown[] | null;
   /** Completed-phase outputs: one ScanConnection[] per connection list + messages. */
-  scanPhaseResults?: { connLists: ScanConnection[][]; messages: ScanMessage[]; messageHistory?: { version: 1; complete: true }; xProfiles?: XProfile[] } | null;
+  scanPhaseResults?: { connLists: ScanConnection[][]; messages: ScanMessage[]; connectionsRead?: { full: boolean; pages: number }; messageHistory?: { version: 1; complete: true }; xProfiles?: XProfile[] } | null;
   /** The owner's own id resolved for the messages pass (direction). */
   scanSelfId?: string | null;
   scanSourceSessionHash?: string | null;
@@ -270,6 +281,9 @@ const KEYS: (keyof State)[] = [
   "lastScanAttemptBySource",
   "hadReplyByConversation",
   "xHistoryBaseline",
+  "linkedinHistory",
+  "linkedinHistoryOutbox",
+  "linkedinConnections",
   "needs",
   "testMode",
   "scanInProgress",
