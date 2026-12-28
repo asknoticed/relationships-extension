@@ -46,6 +46,23 @@ import {
   encodeRestliValue,
 } from "./lib/message-extract";
 import type { XTweetEdgeRow } from "./lib/message-extract";
+import {
+  appendReport,
+  closeHistorySession,
+  confirmConnections,
+  connectionMembers,
+  counterpartHandles,
+  hasKnownConnection,
+  HistoryError,
+  historyConfig,
+  historyReadiness,
+  HISTORY_SESSION_IDLE_MS,
+  newHistoryState,
+  readsConnectionsFromTop,
+  refreshHistoryState,
+  runHistorySession,
+  type LinkedInHistoryState,
+} from "./lib/linkedin-history";
 import { planPhases, assembleScanPayload, type Phase, type ScanExtras } from "./lib/scan-plan";
 import {
   DEFAULT_SOURCE,
@@ -71,6 +88,8 @@ const SCAN_FAILURE_REPORT_ALARM = "scan-failure-report";
 
 const SCAN_TICK_ALARM = "scan-tick";
 const SCAN_TICK_PERIOD_MINUTES = 0.5;
+// NT-405 — re-drives an open older-conversations session after a worker teardown.
+const HISTORY_TICK_ALARM = "history-tick";
 const SCAN_STALE_CUTOFF_MS = 60 * 60 * 1000; // 1h
 
 /**
@@ -1188,6 +1207,12 @@ export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResul
           results.messages = items;
         }
       } else {
+        // NT-405 — while older conversations are being read, the list stops at
+        // the first person noticed already has and is read whole every two weeks.
+        const known = state.linkedinConnections;
+        const scan = { accountKey: scanAccountId, ownerId: ownerAccount?.memberId ?? "", startedAt: state.scanStartedAt ?? now() };
+        const fromTop = readsConnectionsFromTop(known, historyConfig(recipe.messages?.history), state.linkedinHistory, scan);
+        let pages = 0;
         const items = await scanConnections<ScanConnection>({
           fetchPage: async (cursor) => {
             const res = await fetchImpl(substituteCursor(phase.listPathTemplate, recipe, cursor), {
@@ -1200,6 +1225,7 @@ export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResul
             const raw = getByPath(json, recipe.fieldMap.elementsPath);
             const rawCount = Array.isArray(raw) ? raw.length : 0;
             const nextCursor = phase.cursorPath ? normalizeCursor(getByPath(json, phase.cursorPath)) : undefined;
+            if (fromTop && hasKnownConnection(items, known)) return { items, rawCount, nextCursor: null };
             return { items, rawCount, nextCursor };
           },
           pageSize: recipe.paginationParams.pageSize,
@@ -1209,6 +1235,7 @@ export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResul
           startAt,
           initialItems: initialItems as ScanConnection[],
           onPage: async (its, nextCursor) => {
+            pages = typeof nextCursor === "number" ? Math.ceil(nextCursor / recipe.paginationParams.pageSize) : 0;
             await updateCurrentScan(scanSource, scanAccountId, {
               scanPhaseIndex: phaseIndex,
               scanCursor: nextCursor,
@@ -1218,6 +1245,8 @@ export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResul
           },
         });
         results.connLists.push(items);
+        // A capped test scan says nothing about the whole list.
+        if (!testMode && pages > 0) results.connectionsRead = { full: !fromTop, pages };
       }
 
       phaseIndex += 1;
@@ -1260,7 +1289,9 @@ export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResul
     // NT-63 best-effort owner side-passes, AFTER the connection/message phases so
     // a failure here can never abort a completed connections scan. Each is wrapped
     // so a throw degrades to "no extra" rather than wedging the scan.
-    const extras: ScanExtras = { messageHistory: results.messageHistory, ownerAccount, xProfiles: results.xProfiles };
+    const extras: ScanExtras = {
+      messageHistory: results.messageHistory, ownerAccount, xProfiles: results.xProfiles, connectionsRead: results.connectionsRead,
+    };
     await assertCurrent();
     if (recipe.ownerProfile) {
       extras.ownerProfile = await runOwnerProfilePass(recipe, headers, fetchImpl).catch(() => undefined);
@@ -1324,6 +1355,40 @@ export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResul
   }
 }
 
+/**
+ * NT-405 — what a sync adds for people whose older conversations are being
+ * read: the messages found since the last upload, counts about each session,
+ * and, when the connections list was read only from the top, its full size.
+ * Without the recipe's history block this adds nothing.
+ */
+function withLinkedInHistory(
+  state: Partial<State>, recipe: ScanRecipe, accountId: string | null,
+  payload: Record<string, unknown>, extras: ScanExtras,
+): Partial<PendingScan> {
+  if (!accountId || !historyConfig(recipe.messages?.history)) return {};
+  const connections = payload.connections as ScanConnection[];
+  const ownerId = extras.ownerAccount?.memberId;
+  const read = ownerId && extras.connectionsRead ? { ownerId, ...extras.connectionsRead } : undefined;
+  const known = state.linkedinConnections;
+  const outbox = state.linkedinHistoryOutbox?.accountKey === accountId ? state.linkedinHistoryOutbox : null;
+  const messages = [...(payload.messages as ScanMessage[]), ...(outbox?.messages ?? [])];
+  const added: Partial<PendingScan> = {
+    payload: {
+      ...payload,
+      messages,
+      ...(outbox?.sessions.length ? { history: { sessions: outbox.sessions } } : {}),
+    },
+    ...(read ? { connectionsRead: read } : {}),
+    ...(outbox ? { historySent: { messages: outbox.messages.length, lastSessionAt: outbox.sessions.at(-1)?.startedAt ?? 0 } } : {}),
+  };
+  if (read && !read.full && known) {
+    const total = Object.keys({ ...known.members, ...connectionMembers(connections) }).length;
+    added.count = total;
+    added.payload = { ...added.payload, connectionsTotal: total, memberHandles: counterpartHandles(messages, known) };
+  }
+  return added;
+}
+
 /** Persist the finished scan, hand off, and tear down the keepalive tick. */
 async function finalizeScan(
   recipe: ScanRecipe,
@@ -1350,13 +1415,15 @@ async function finalizeScan(
     }
 
     clearScanTick();
+    const sent = state.scanStartedAt == null ? payload : { ...payload, chromeScanStartedAt: state.scanStartedAt };
     const pending: PendingScan = {
       id: crypto.randomUUID(),
       source,
       ingestPath,
-      payload: state.scanStartedAt == null ? payload : { ...payload, chromeScanStartedAt: state.scanStartedAt },
+      payload: sent,
       count,
       accountKey: scanAccountId,
+      ...withLinkedInHistory(state, recipe, scanAccountId, sent, extras),
     };
     const pendingScans = { ...(state.pendingScans ?? {}), [source]: pending };
     const cleared = {
@@ -1643,6 +1710,199 @@ async function autoScanGrantedSources(): Promise<void> {
   if (targets.length === 0) return;
   const admission = await initializeScanPlan(targets, { queueIfBusy: true });
   if (admission.ok && admission.status === "started") await continueScanPlan();
+}
+
+// ── Older LinkedIn conversations (NT-405) ───────────────────────────────────
+
+/** Once noticed has an upload: drop what it carried and note the connections it now has. */
+async function confirmLinkedInHistory(state: Partial<State>, pending: PendingScan, confirmedAt: number): Promise<void> {
+  const accountId = pending.accountKey ?? null;
+  const { historySent, connectionsRead } = pending;
+  const outbox = state.linkedinHistoryOutbox;
+  if (historySent && outbox && outbox.accountKey === accountId) {
+    await setState({ linkedinHistoryOutbox: {
+      ...outbox,
+      messages: outbox.messages.slice(historySent.messages),
+      sessions: outbox.sessions.filter((session) => session.startedAt > historySent.lastSessionAt),
+    } });
+  }
+  if (!connectionsRead || !accountId) return;
+  const known = confirmConnections(
+    state.linkedinConnections, { accountKey: accountId, ...connectionsRead },
+    pending.payload.connections as ScanConnection[], confirmedAt,
+  );
+  // Storage full: the next sync reads the whole list again.
+  await setState({ linkedinConnections: known })
+    .catch(() => setState({ linkedinConnections: null })).catch(() => undefined);
+}
+
+/** The session must stop now, without counting as a LinkedIn error. */
+class HistoryYield extends Error {}
+
+/**
+ * Everything a session needs, or null when history must not run: the recipe
+ * has no history block, a sync is running, due or not cleanly confirmed, or
+ * LinkedIn access is missing.
+ */
+async function historyContext(state: Partial<State>) {
+  const recipe = recipesOf(state)[DEFAULT_SOURCE];
+  const config = historyConfig(recipe?.messages?.history);
+  const events = recipe?.messages?.messageEvents;
+  const fieldMap = recipe?.messages?.messageFieldMap;
+  const accountId = accountKey(state.account);
+  const known = state.linkedinConnections;
+  if (!recipe?.ownerAccountSource || !config || !events?.sentAtPath || !accountId) return null;
+  if (!fieldMap || !("mode" in fieldMap) || fieldMap.mode !== "participantConversations") return null;
+  if (!known || known.accountKey !== accountId || state.testMode) return null;
+  if (state.scanInProgress || state.scanQueue?.length) return null;
+  if (state.scanFailures?.[DEFAULT_SOURCE] || state.syncRecovery?.[DEFAULT_SOURCE] || state.pendingScans?.[DEFAULT_SOURCE]) return null;
+  if (!state.lastScanBySource?.[DEFAULT_SOURCE] || scanDue(state, DEFAULT_SOURCE)) return null;
+  if (!(await grantedSources({ [DEFAULT_SOURCE]: recipe })).length) return null;
+  return { recipe, config, events, fieldMap, accountId, known };
+}
+
+let historyRunning = false;
+
+/**
+ * Start, continue or end the day's session. Only the six-hourly check starts
+ * one; the tick continues one the worker was torn down under.
+ */
+export async function driveLinkedInHistory(
+  deps: Pick<RunScanDeps, "fetchImpl" | "sleep" | "nowMs"> & { mayStart?: boolean; random?: () => number } = {},
+): Promise<void> {
+  if (historyRunning) return;
+  historyRunning = true;
+  const now = deps.nowMs ?? (() => Date.now());
+  try {
+    let state = await getState();
+    let context = await historyContext(state);
+    let history = state.linkedinHistory ?? null;
+
+    const save = (next: LinkedInHistoryState, found?: ScanMessage) => withAccountStateMutation(async () => {
+      const current = await getState();
+      if (accountKey(current.account) !== next.accountKey) throw new HistoryYield();
+      const outbox = current.linkedinHistoryOutbox?.accountKey === next.accountKey
+        ? current.linkedinHistoryOutbox : { accountKey: next.accountKey, messages: [], sessions: [] };
+      await setState({
+        linkedinHistory: next,
+        ...(found ? { linkedinHistoryOutbox: { ...outbox, messages: [...outbox.messages, found] } } : {}),
+      });
+      history = next;
+    });
+    const close = (error?: string) => withAccountStateMutation(async () => {
+      const current = await getState();
+      if (!current.linkedinHistory || accountKey(current.account) !== current.linkedinHistory.accountKey) return;
+      const closed = closeHistorySession(current.linkedinHistory, now(), error);
+      const accountId = closed.state.accountKey;
+      const outbox = current.linkedinHistoryOutbox?.accountKey === accountId
+        ? current.linkedinHistoryOutbox : { accountKey: accountId, messages: [], sessions: [] };
+      await setState({
+        linkedinHistory: closed.state,
+        ...(closed.report ? { linkedinHistoryOutbox: { ...outbox, sessions: appendReport(outbox.sessions, closed.report) } } : {}),
+      });
+      history = closed.state;
+      void chrome.alarms.clear(HISTORY_TICK_ALARM);
+    });
+
+    if (!context) {
+      // Paused by a sync, the session continues once it is confirmed. Without
+      // the recipe's block, or an hour later, it is over.
+      const enabled = historyConfig(recipesOf(state)[DEFAULT_SOURCE]?.messages?.history);
+      const idle = now() - (history?.lastRequestAt ?? history?.session?.startedAt ?? 0);
+      if (!history?.session) void chrome.alarms.clear(HISTORY_TICK_ALARM);
+      else if (!enabled || idle >= HISTORY_SESSION_IDLE_MS || idle < 0) await close();
+      return;
+    }
+    const { recipe, config, events, fieldMap, accountId, known } = context;
+    if (history && (history.accountKey !== accountId || history.ownerId !== known.ownerId)) history = null;
+    if (history) history = refreshHistoryState(history, config);
+
+    let ready = historyReadiness(history, known, config, SCAN_PERIOD_MS, now());
+    if (ready?.action === "close") {
+      await close();
+      ready = historyReadiness(history, known, config, SCAN_PERIOD_MS, now());
+    }
+    if (!ready || ready.action === "close" || (ready.action === "start" && !deps.mayStart)) {
+      if (!history?.session) void chrome.alarms.clear(HISTORY_TICK_ALARM);
+      return;
+    }
+    if (globalThis.navigator?.onLine === false) return;
+    const signedIn = await isSignedIn(recipe);
+    const headers = signedIn === false ? null : await buildCsrfHeaders(recipe);
+    if (!headers) {
+      if (history?.session) await close("signed_out");
+      return;
+    }
+    if (ready.action === "start") {
+      const budget = ready.budget;
+      await withAccountStateMutation(async () => {
+        const current = await getState();
+        if (accountKey(current.account) !== accountId || current.linkedinConnections?.accountKey !== accountId) throw new HistoryYield();
+        history = {
+          ...(history ?? newHistoryState(accountId, known.ownerId, config.resumeKey)),
+          session: { startedAt: now(), budget, requests: 0, listPages: 0, conversations: 0 },
+        };
+        // Spent up front, so an interrupted session can never spend it twice.
+        await setState({
+          linkedinHistory: history,
+          linkedinConnections: { ...current.linkedinConnections, credit: current.linkedinConnections.credit - budget },
+        });
+      });
+      chrome.alarms.create(HISTORY_TICK_ALARM, { periodInMinutes: SCAN_TICK_PERIOD_MINUTES });
+    }
+
+    const assertAllowed = async () => {
+      state = await getState();
+      context = await historyContext(state);
+      if (!context || context.accountId !== accountId || globalThis.navigator?.onLine === false) throw new HistoryYield();
+    };
+    try {
+      const open = history!;
+      if (open.session!.requests >= open.session!.budget) {
+        await close();
+        return;
+      }
+      // Without a rotation handler a re-issued session cookie stops the run.
+      // The tick then proves the owner again, inside the session's budget.
+      const bound = await bindSourceSession(recipe, {}, deps.fetchImpl ?? globalThis.fetch);
+      const { minDelayMs, maxDelayMs } = config;
+      await (deps.sleep ?? realSleep)(minDelayMs + (deps.random ?? Math.random)() * (maxDelayMs - minDelayMs));
+      await assertAllowed();
+      await save({ ...open, lastRequestAt: now(), session: { ...open.session!, requests: open.session!.requests + 1 } });
+      const owner = await readSourceOwner(recipe, headers, bound.fetch);
+      if (owner.memberId !== known.ownerId) {
+        await close();
+        return;
+      }
+      await runHistorySession({
+        config, events, fieldMap, state: history!, assertAllowed, save, now,
+        sleep: deps.sleep ?? realSleep,
+        random: deps.random,
+        alreadyRead: (urn, at) => {
+          const verdict = state.hadReplyByConversation?.[urn];
+          return verdict?.sentAt !== undefined && verdict.at >= at;
+        },
+        fetchJson: async (path) => {
+          const response = await bound.fetch(recipe.targetOrigin + path, { credentials: "include", headers }).catch((error) => {
+            if (error instanceof SourceAccountError) throw error;
+            throw new HistoryError("network");
+          });
+          if (!response.ok) throw new HistoryError(`http_${response.status}`);
+          return response.json().catch(() => { throw new HistoryError("json"); });
+        },
+      });
+      await close();
+    } catch (error) {
+      if (error instanceof HistoryYield) return;
+      if (error instanceof SourceAccountError && error.reason === "changed") return;
+      await close(error instanceof HistoryError ? error.code
+        : error instanceof SourceAccountError ? `account_${error.reason}` : "unexpected");
+    }
+  } catch (error) {
+    if (!(error instanceof HistoryYield)) throw error;
+  } finally {
+    historyRunning = false;
+  }
 }
 
 function isIncompleteX(pending: PendingScan): boolean {
@@ -2012,6 +2272,9 @@ async function handleExternal(
                 lastScanStartedAt: null,
                 hadReplyByConversation: {},
                 xHistoryBaseline: null,
+                linkedinHistory: null,
+                linkedinHistoryOutbox: null,
+                linkedinConnections: null,
                 scanFailures: {},
                 failedScanReports: {},
                 syncRecovery: {},
@@ -2262,6 +2525,7 @@ async function handleExternal(
           syncTabId: null,
           syncTabIds,
         });
+        await confirmLinkedInHistory(state, pending, confirmedAt);
         return { tabId };
       });
       if (confirmed?.tabId != null) await chrome.tabs.remove(confirmed.tabId).catch(() => {});
@@ -2400,6 +2664,10 @@ export function registerListeners(): void {
       })();
       return;
     }
+    if (alarm.name === HISTORY_TICK_ALARM) {
+      void driveLinkedInHistory();
+      return;
+    }
     if (alarm.name === SCAN_FAILURE_REPORT_ALARM) return;
     if (alarm.name === HANDOFF_RETRY_ALARM || alarm.name === SCAN_ALARM) {
       void getState().then(async ({ noticedOrigin }) => {
@@ -2407,7 +2675,7 @@ export function registerListeners(): void {
       });
     }
     if (alarm.name !== SCAN_ALARM) return;
-    void autoScanGrantedSources();
+    void autoScanGrantedSources().then(() => driveLinkedInHistory({ mayStart: true }));
   });
 
   // Signing in to a network after pairing starts its sync, as the connection
@@ -2492,7 +2760,9 @@ export function registerListeners(): void {
       scanAccountId,
       account,
       scanQueue,
+      linkedinHistory,
     } = await getState();
+    if (linkedinHistory?.session) chrome.alarms.create(HISTORY_TICK_ALARM, { periodInMinutes: SCAN_TICK_PERIOD_MINUTES });
     if (!scanInProgress) {
       if ((scanQueue?.length ?? 0) > 0) await drainScanQueue();
     } else if (isScanStale(scanStartedAt, Date.now())) {
