@@ -126,6 +126,90 @@ describe("scheduled retry after a passing failure", () => {
     expect(requests).toHaveLength(1);
   });
 
+  it("waits three days after a second sync in a row that never got an answer", async () => {
+    await store({ unreachedSources: { [SOURCE]: true } });
+    answer = () => { throw new TypeError("Failed to fetch"); };
+    await scheduledCheck();
+    expect((await failure()).retryAt).toBe((await state()).lastScanAttemptBySource[SOURCE] + 3 * DAY);
+  });
+
+  it("forgets earlier unanswered syncs once the network answers", async () => {
+    await store({ unreachedSources: { [SOURCE]: true } });
+    await scheduledCheck();
+    expect((await state()).unreachedSources).toEqual({ [SOURCE]: false });
+  });
+
+  // A scan whose list page keeps failing ends at the one-hour limit.
+  const timeOut = async (status: number | null, resync: boolean) => {
+    const attempt = Date.now() - 2 * HOUR;
+    await store({
+      lastScanAttemptBySource: { [SOURCE]: attempt },
+      ...(resync ? { syncRecovery: { [SOURCE]: { rescans: 0, uploads: 0, status: "retrying" } } } : {}),
+      scanInProgress: true, scanSource: SOURCE, scanPhaseIndex: 0, scanCursor: 0, scanItems: [],
+      scanPhaseResults: { connLists: [], messages: [] }, scanStartedAt: Date.now(),
+    });
+    answer = (path) => {
+      if (status === null) throw new TypeError("Failed to fetch");
+      return path === "/me" ? ok(path) : new Response("", { status });
+    };
+    await sw.continueScan().catch(() => undefined);
+    await chromeMock().storage.local.set({ scanStartedAt: attempt });
+    await sw.continueScan();
+    return attempt;
+  };
+
+  it.each([[429, false], [404, false], [503, false], [503, true]])(
+    "waits three days after a timeout where LinkedIn answered %i (Resync: %s)", async (status, resync) => {
+      const attempt = await timeOut(status, resync);
+      expect((await failure()).retryAt).toBe(attempt + 3 * DAY);
+      const sent = requests.length;
+      await chromeMock().storage.local.set(attemptedAgo(DAY + HOUR));
+      await scheduledCheck();
+      expect(requests).toHaveLength(sent);
+    });
+
+  it("leaves a Resync that LinkedIn refused to the user for good", async () => {
+    await timeOut(429, true);
+    expect((await failure()).retryAt).toBeNull();
+    const sent = requests.length;
+    await chromeMock().storage.local.set(attemptedAgo(30 * DAY));
+    await scheduledCheck();
+    expect(requests).toHaveLength(sent);
+  });
+
+  it("waits three days when a scan that had read pages stays offline past its hour", async () => {
+    const attempt = Date.now() - 2 * HOUR;
+    await store({
+      lastScanAttemptBySource: { [SOURCE]: attempt }, scanAnswer: "ok",
+      scanInProgress: true, scanSource: SOURCE, scanPhaseIndex: 0, scanCursor: 2, scanItems: [{}],
+      scanPhaseResults: { connLists: [], messages: [] }, scanStartedAt: attempt,
+    });
+    online = false;
+    chromeMock().alarms.onAlarm.dispatch({ name: "scan-tick" });
+    await vi.waitFor(async () => expect((await failure())?.retryAt).toBe(attempt + 3 * DAY));
+  });
+
+  it("keeps a Resync pressed offline in the queue, without spending its daily limit", async () => {
+    await store({ scanFailures: { [SOURCE]: { message: "x", retryAt: null } } });
+    online = false;
+    const answered = await new Promise<any>((resolve) => chromeMock().runtime.onMessageExternal.dispatch(
+      { type: "retrySync", source: SOURCE, accountId: account.id }, { origin: "https://asknoticed.com" }, resolve));
+    expect(answered).toMatchObject({ ok: true });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(await state()).toMatchObject({ scanQueue: [SOURCE], lastScanAttemptBySource: {} });
+    expect((await state()).scanInProgress ?? false).toBe(false);
+    online = true;
+    chromeMock().alarms.onAlarm.dispatch({ name: "scan-tick" });
+    await vi.waitFor(async () => expect((await state()).pendingScans?.[SOURCE]).toBeTruthy());
+  });
+
+  it("reports the retry date as the next sync", async () => {
+    const retryAt = Date.now() + 2 * DAY;
+    await store({ ...attemptedAgo(DAY), scanFailures: { [SOURCE]: { message: "x", retryAt } } });
+    const status = await new Promise<any>((resolve) => chromeMock().runtime.onMessage.dispatch({ type: "getStatus" }, {}, resolve));
+    expect((status.status ?? status).nextScanAt).toBe(retryAt);
+  });
+
   it("retries a Resync that a passing problem ended, and forgets the Resync", async () => {
     await store({
       ...attemptedAgo(DAY + HOUR),
@@ -143,7 +227,7 @@ describe("scheduled retry after a passing failure", () => {
     expect(requests).toEqual([]);
   });
 
-  it("gives failures stuck before 1.8.1 a date once, and leaves real ones alone", async () => {
+  it("gives failures stuck before 1.8.1 a normal sync date, and leaves real ones alone", async () => {
     const at = Date.now() - HOUR;
     const changed = { message: "changed", reason: "account_changed" };
     await store({
