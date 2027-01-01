@@ -203,6 +203,38 @@ describe("scheduled retry after a passing failure", () => {
     await vi.waitFor(async () => expect((await state()).pendingScans?.[SOURCE]).toBeTruthy());
   });
 
+  it.each([["refused", null], ["dated", 2 * DAY]])("opening Activity does not restart a %s LinkedIn failure", async (_, wait) => {
+    await store({
+      ...attemptedAgo(2 * DAY), scanFailures: { [SOURCE]: { message: "x", retryAt: wait === null ? null : Date.now() + wait } },
+    });
+    const reply = await new Promise<any>((resolve) => chromeMock().runtime.onMessageExternal.dispatch(
+      { type: "scanNow", source: SOURCE, accountId: account.id }, { origin: "https://asknoticed.com" }, resolve));
+    expect(reply).toEqual({ ok: false, error: "request_failed" });
+    expect(requests).toEqual([]);
+    expect(await failure()).toBeTruthy();
+  });
+
+  it("waits three days when LinkedIn is signed out midway through a scheduled scan", async () => {
+    const attempt = Date.now() - HOUR;
+    await store({
+      lastScanAttemptBySource: { [SOURCE]: attempt }, scanAnswer: "ok",
+      scanInProgress: true, scanSource: SOURCE, scanPhaseIndex: 0, scanCursor: 2, scanItems: [{}],
+      scanPhaseResults: { connLists: [], messages: [] }, scanStartedAt: Date.now(),
+    });
+    vi.mocked(chromeMock().cookies.get).mockResolvedValue(null);
+    await expect(sw.continueScan()).resolves.toMatchObject({ needs: "network-signin" });
+    expect((await failure()).retryAt).toBe(attempt + 3 * DAY);
+  });
+
+  it("honours the retry date on installs that never recorded attempts", async () => {
+    await store({
+      lastScanBySource: null, lastScanAttemptBySource: null, lastScanStartedAt: Date.now() - 4 * DAY,
+      scanFailures: { [SOURCE]: { message: "x", retryAt: Date.now() + DAY } },
+    });
+    await scheduledCheck();
+    expect(requests).toEqual([]);
+  });
+
   it("reports the retry date as the next sync", async () => {
     const retryAt = Date.now() + 2 * DAY;
     await store({ ...attemptedAgo(DAY), scanFailures: { [SOURCE]: { message: "x", retryAt } } });

@@ -588,8 +588,11 @@ async function clearCurrentScan(
   const signedOut = extra?.needs === "network-signin";
   const userStarted = Boolean(state.syncRecovery?.[source]);
   const failure = signedOut
-    ? recipesOf(state)[source]?.messages?.xHistory || userStarted
-      ? historyFailureState(state, source, "Sign in to the network, then retry the scan.") : {}
+    // Signed out midway, a scheduled scan that had read something also waits its
+    // normal cadence; one that read nothing starts on the next sign-in.
+    ? recipesOf(state)[source]?.messages?.xHistory || userStarted || state.scanAnswer
+      ? historyFailureState(state, source, "Sign in to the network, then retry the scan.", undefined, undefined,
+        source === DEFAULT_SOURCE && !userStarted) : {}
     // A refusal ends the user's Resync until they try again. A scheduled scan
     // comes back at its normal cadence, when noticed may serve a fixed recipe.
     : historyFailureState(state, source, SCAN_TIMEOUT_MESSAGE, undefined, undefined, !(userStarted && state.scanAnswer === "refused"));
@@ -1741,11 +1744,11 @@ function scanDue(state: Partial<State>, source: string): boolean {
 /** When scanDue next becomes true for a source; null when it has no history. */
 function nextScanDueAt(state: Partial<State>, source: string): number | null {
   // Old installations recorded only the shared start time.
-  if (state.lastScanBySource == null && state.lastScanAttemptBySource == null)
-    return state.lastScanStartedAt == null ? null : state.lastScanStartedAt + SCAN_PERIOD_MS;
+  const legacy = state.lastScanBySource == null && state.lastScanAttemptBySource == null ? state.lastScanStartedAt : null;
   const synced = state.lastScanBySource?.[source]?.at;
   const attempted = state.lastScanAttemptBySource?.[source];
   const due = [
+    legacy == null ? null : legacy + SCAN_PERIOD_MS,
     synced == null ? null : synced + SCAN_PERIOD_MS,
     attempted == null ? null : attempted + LINKEDIN_MIN_SCAN_INTERVAL_MS,
     ...sourceAliases(source).map((alias) => state.scanFailures?.[alias]?.retryAt),
@@ -2299,6 +2302,11 @@ async function handleExternal(
           // Signed out stops here, before any attempt is recorded, so the page
           // can stay quiet for people who do not use the network.
           beforeStart: async () => {
+            // noticed sends this by itself when Activity opens, so a failed
+            // LinkedIn sync still waits for its retry date or a Resync.
+            const failure = (await getState()).scanFailures?.[scanSource];
+            if (scanSource === DEFAULT_SOURCE && failure && (failure.retryAt == null || Date.now() < failure.retryAt))
+              return "request_failed";
             if (!(await grantedSources({ [scanSource]: recipe })).includes(scanSource))
               return "permission_required";
             const signedIn = await isSignedIn(recipe);

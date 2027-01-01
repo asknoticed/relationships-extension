@@ -61,7 +61,8 @@ harness swaps the global `chrome`):
   `scanQueue` without recording an attempt, and a running one waits for the connection. A scan ended by an unreachable
   network, a 5xx or the one-hour timeout stores `scanFailures[source].retryAt`, which `scanDue` honours: three days after
   the attempt, the normal cadence, if the network answered anything (`scanAnswer`); one day only for the first failure
-  in a row that never got an answer. So retries never exceed the normal schedule. `retryAt: null` (signed out, refused,
+  in a row that never got an answer. So retries never exceed the normal schedule. Opening Activity
+  (`scanNow` from noticed) doesn't restart a failed LinkedIn sync either. `retryAt: null` (signed out, refused,
   another account, page limits, a Resync the network refused) still waits for the user. Failures stored before 1.8.1 as
   `account_unavailable` or timed out can't be told apart, so an update gives each one normal scheduled attempt.
 
