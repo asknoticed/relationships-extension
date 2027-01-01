@@ -1,0 +1,48 @@
+<!doctype html>
+<!-- Source of the Edge Add-ons images. Render with: node store-assets/edge/src/render.cjs -->
+<html lang="en"><head><meta charset="utf-8" /><style>
+@font-face{font-family:Switzer;font-weight:400;src:url(Switzer-400.woff2)}
+@font-face{font-family:Switzer;font-weight:500;src:url(Switzer-500.woff2)}
+@font-face{font-family:Switzer;font-weight:600;src:url(Switzer-600.woff2)}
+*{box-sizing:border-box;margin:0}
+body{font-family:Switzer,sans-serif;color:#1c1c1a;-webkit-font-smoothing:antialiased}
+.art{position:relative;overflow:hidden;background:#f7f6f4;display:none}
+.art.on{display:flex}
+.scene{position:absolute;background:url(scene.jpg) center/cover;border-radius:16px}
+.brand{display:flex;align-items:center;gap:12px;font-weight:600;font-size:20px}
+.brand img{width:40px;height:40px;border-radius:9px}
+h1{font-weight:600;letter-spacing:-.025em;line-height:1.08}
+p{color:#5f5f5b;line-height:1.45}
+.ui{position:absolute;border-radius:16px;box-shadow:0 24px 60px rgb(0 0 0/.16)}
+#screenshot-1,#screenshot-2{width:1280px;height:800px}
+#screenshot-1 .text{position:absolute;left:64px;top:0;height:800px;width:440px;display:flex;flex-direction:column;justify-content:center;gap:22px}
+#screenshot-1 h1{font-size:50px}#screenshot-1 p{font-size:20px}
+#screenshot-1 .scene{left:560px;top:16px;right:16px;bottom:16px}
+#screenshot-1 .ui{left:608px;top:50%;transform:translateY(-50%);width:608px}
+#screenshot-2{flex-direction:column;padding:64px;gap:40px;justify-content:center}
+#screenshot-2 h1{font-size:46px}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:20px}
+.card{background:#fff;border:1px solid #e4e3df;border-radius:16px;padding:32px}
+.card h2{font-size:22px;font-weight:600;margin-bottom:20px}
+.card li{list-style:none;font-size:19px;line-height:1.4;padding:11px 0;color:#3b3b38;border-top:1px solid #efeeea}
+.card ul{padding:0}
+#small{width:440px;height:280px}#small .scene{inset:0;border-radius:0}
+#small .panel{position:absolute;inset:24px;background:rgb(255 255 255/.92);border-radius:14px;padding:26px;display:flex;flex-direction:column;justify-content:space-between}
+#small h1{font-size:30px}
+#large{width:1400px;height:560px}
+#large .text{position:absolute;left:72px;top:0;height:560px;width:520px;display:flex;flex-direction:column;justify-content:center;gap:20px}
+#large h1{font-size:54px}#large p{font-size:21px}
+#large .scene{left:640px;top:16px;right:16px;bottom:16px}
+#large .ui{left:720px;top:72px;width:600px}
+</style></head><body>
+<section class="art" id="screenshot-1"><div class="text"><div class="brand"><img src="../../../icons/icon128.png" alt="">noticed</div>
+<h1>Bring your LinkedIn network into noticed</h1><p>Connect once. Your connections stay up to date on their own.</p></div>
+<div class="scene"></div><img class="ui" src="connectors.png" alt=""></section>
+<section class="art" id="screenshot-2"><div class="brand"><img src="../../../icons/icon128.png" alt="">noticed</div>
+<h1>What the extension reads, and what it doesn’t</h1><div class="cols">
+<div class="card"><h2>It reads</h2><ul><li>Your LinkedIn connections: name, headline, photo, date</li><li>Who you exchange messages with, and when</li><li>The same for X, if you are signed in there</li></ul></div>
+<div class="card"><h2>It never collects</h2><ul><li>The text of your messages</li><li>Your LinkedIn or X password</li><li>Your browsing on other sites</li></ul></div></div>
+<p style="font-size:19px">Everything goes only to your own noticed account. The code is open source.</p></section>
+<section class="art" id="small"><div class="scene"></div><div class="panel"><div class="brand"><img src="../../../icons/icon128.png" alt="">noticed</div><h1>Bring your LinkedIn network into noticed</h1></div></section>
+<section class="art" id="large"><div class="text"><div class="brand"><img src="../../../icons/icon128.png" alt="">noticed</div><h1>Bring your LinkedIn network into noticed</h1><p>Connect once. Your connections stay up to date on their own.</p></div><div class="scene"></div><img class="ui" src="connectors.png" alt=""></section>
+</body></html>
