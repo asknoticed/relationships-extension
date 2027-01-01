@@ -2,7 +2,8 @@ import { getByPath } from "./recipe";
 import type { ScanRecipe, State } from "./storage";
 
 export class SourceAccountError extends Error {
-  constructor(readonly reason: "changed" | "unavailable" | "unproven") {
+  /** `passing`: the network could not be reached, so the same scan can work later. */
+  constructor(readonly reason: "changed" | "unavailable" | "unproven", readonly passing = false) {
     super(`source_account_${reason}`);
   }
 }
@@ -14,7 +15,8 @@ export async function readSourceOwner(
   try {
     const res = await fetchImpl(recipe.targetOrigin + spec.listPathTemplate,
     { credentials: "include", cache: "no-store", headers });
-    if (!res.ok) throw new SourceAccountError("unavailable");
+    // LinkedIn's 999 refuses the request, so it is not a server error.
+    if (!res.ok) throw new SourceAccountError("unavailable", res.status >= 500 && res.status < 600);
     const json = await res.json();
     const memberId = String(getByPath(json, spec.idPath) ?? "").split(":").pop()?.trim() ?? "";
     const username = String(getByPath(json, spec.usernamePath) ?? "").trim().toLowerCase();
@@ -22,7 +24,8 @@ export async function readSourceOwner(
     return { memberId, username };
   } catch (error) {
     if (error instanceof SourceAccountError) throw error;
-    throw new SourceAccountError("unavailable");
+    // An answer that isn't JSON is a sign-in page; anything else never arrived.
+    throw new SourceAccountError("unavailable", !(error instanceof SyntaxError));
   }
 }
 
@@ -105,6 +108,8 @@ export async function bindSourceSession(
 export function sourceAccountFailureMessage(error: SourceAccountError): string {
   return error.reason === "changed"
     ? "The signed-in network account changed. Sign in to the original account and retry."
+    : error.passing
+    ? "We couldn't reach the network. The next scheduled check tries again, or you can retry."
     : error.reason === "unproven"
       ? "This scan's network account could not be verified. Start a new scan."
       : "We couldn't verify the signed-in network account. Sign in to the network and retry.";

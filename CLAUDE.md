@@ -57,6 +57,11 @@ harness swaps the global `chrome`):
 - `onAlarm` — every six hours, syncs each granted network that `scanDue` says is due: three days
   after its own last confirmed sync, and never within 24 hours of its last attempt. Then it may start the
   day's older-conversations session (below).
+  **Passing failures retry by themselves (1.8.1).** Nothing starts offline (`navigator.onLine`), and a running scan
+  waits for the connection. A scan ended by an unreachable network, a 5xx or the one-hour timeout stores
+  `scanFailures[source].retryAt`; the scheduled check repeats it after that: a day after the attempt when nothing was
+  read (or X resumes its checkpoint), three days when it had read something, so retries never exceed the normal
+  schedule. `retryAt: null` (signed out, refused, another account, page limits) still waits for the user's Resync.
 
 `runScan` composes the pure libs: `cookies.ts` (read the session cookie → CSRF header) → `fetch-engine.ts`
 (`scanConnections`: paced, jittered, page-capped pagination; test mode caps to 2 requests) → `recipe.ts`

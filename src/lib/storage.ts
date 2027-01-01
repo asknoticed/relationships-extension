@@ -235,6 +235,9 @@ export type State = {
     message: string;
     /** Absent on failures recorded before 1.3.5. */
     reason?: ScanFailureReason;
+    /** When the scheduled check tries again by itself; null when only the user
+     * can retry. Absent on failures recorded before 1.8.1. */
+    retryAt?: number | null;
     checkpoint?: XHistoryCheckpoint;
     resume?: {
       accountId: string;
