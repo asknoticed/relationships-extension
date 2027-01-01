@@ -620,12 +620,26 @@ function passingFailureState(state: Partial<State>, source: string): { retryAt: 
   return { retryAt: (state.lastScanAttemptBySource?.[source] ?? Date.now()) + wait, unreached };
 }
 
+const isServerError = (status: number): boolean => status >= 500 && status < 600;
+
+/** The network would not serve a page (LinkedIn also answers 999). Asking again
+ * right away cannot help, so the scan ends at the first one. */
+class PageRefusedError extends Error {}
+
+/** How often in a row a scan repeats a page the network answered unusably. */
+const MAX_UNUSABLE_ANSWERS = 3;
+
+function assertPageAnswered(response: Response, kind: string): void {
+  if (response.ok) return;
+  const message = `${kind} page fetch failed: ${response.status}`;
+  throw isServerError(response.status) ? new Error(message) : new PageRefusedError(message);
+}
+
 /** Remember how the network last answered, so an ended scan can tell why. */
 function recordAnswers(fetchImpl: typeof fetch, source: string, accountId: string | null): typeof fetch {
   return async (input, init) => {
     const response = await fetchImpl(input, init);
-    // LinkedIn's 999 refuses the request, so it is not a server error.
-    const answer = response.ok ? "ok" : response.status >= 500 && response.status < 600 ? "error" : "refused";
+    const answer = response.ok ? "ok" : isServerError(response.status) ? "error" : "refused";
     const state = await getState();
     if (state.scanAnswer !== answer) {
       await updateCurrentScan(source, accountId, {
@@ -1065,6 +1079,7 @@ async function runLinkedInMessageEventsPass(
 export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResult> {
   if (scanRunning) return { ok: true, note: "already-running" };
   scanRunning = true;
+  let lastRequestAnswered = false;
   let activeScan: { source: string; accountId: string | null; recipe: ScanRecipe } | undefined;
   try {
     let unguardedFetch = deps.fetchImpl ?? globalThis.fetch;
@@ -1089,7 +1104,13 @@ export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResul
     }
     const scanAccountId = normalizeAccountKey(state.scanAccountId) ?? accountKey(state.account);
     activeScan = { source: scanSource, accountId: scanAccountId, recipe };
-    fetchImpl = unguardedFetch = recordAnswers(unguardedFetch, scanSource, scanAccountId);
+    const recorded = recordAnswers(unguardedFetch, scanSource, scanAccountId);
+    fetchImpl = unguardedFetch = async (input, init) => {
+      lastRequestAnswered = false;
+      const response = await recorded(input, init);
+      lastRequestAnswered = true;
+      return response;
+    };
     const assertCurrent = () => assertCurrentScan(scanSource, scanAccountId);
     if (state.scanAccountId !== scanAccountId) {
       await updateCurrentScan(scanSource, scanAccountId, { scanAccountId });
@@ -1240,7 +1261,7 @@ export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResul
                 credentials: "include",
                 headers,
               });
-              if (!res.ok) throw new Error(`messages page fetch failed: ${res.status}`);
+              assertPageAnswered(res, "messages");
               const json = await res.json();
               if (!selfId && m.selfIdPath) selfId = String(getByPath(json, m.selfIdPath) ?? "");
               const items = extractMessages(json, m.messageFieldMap, selfId, m.excludeUnreplied ?? false);
@@ -1260,6 +1281,7 @@ export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResul
                 scanCursor: nextCursor,
                 scanItems: its,
                 scanSelfId: selfId,
+                scanRetryCount: 0,
               });
             },
           });
@@ -1278,7 +1300,7 @@ export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResul
               credentials: "include",
               headers,
             });
-            if (!res.ok) throw new Error(`scan page fetch failed: ${res.status}`);
+            assertPageAnswered(res, "scan");
             const json = await res.json();
             const items = applyFieldMap(json, recipe.fieldMap, recipe.xUserFieldMap);
             const raw = getByPath(json, recipe.fieldMap.elementsPath);
@@ -1300,6 +1322,7 @@ export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResul
               scanCursor: nextCursor,
               scanItems: its,
               scanSelfId: selfId,
+              scanRetryCount: 0,
             });
           },
         });
@@ -1316,6 +1339,7 @@ export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResul
         scanItems: [],
         scanPhaseResults: results,
         scanSelfId: selfId,
+        scanRetryCount: 0,
       });
     }
 
@@ -1388,9 +1412,38 @@ export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResul
     if (error instanceof ScanSupersededError) return { ok: false, note: "superseded" };
     if (!(error instanceof SourceAccountError)) {
       // A target that refuses a page (4xx) or answers in a shape the recipe
-      // can't map points at a stale recipe. The scan tick retries; meanwhile
-      // the next signed-in noticed page re-pairs with a fresh one.
+      // can't map points at a stale recipe: the next signed-in noticed page
+      // re-pairs with a fresh one.
       await setState({ needsRecipe: true }).catch(() => undefined);
+    }
+    // The scan tick repeats a page that never got an answer. One the network
+    // refused ends the scan at once, and one it keeps answering unusably after a
+    // few tries, so a scan never repeats the same request for its whole hour.
+    if (activeScan && !(error instanceof SourceAccountError) && (error instanceof PageRefusedError || lastRequestAnswered)) {
+      const { source, accountId, recipe } = activeScan;
+      const current = await getState();
+      const refused = error instanceof PageRefusedError;
+      const failed = (current.scanRetryCount ?? 0) + 1;
+      try {
+        if (!refused && failed < MAX_UNUSABLE_ANSWERS) {
+          await updateCurrentScan(source, accountId, { scanRetryCount: failed });
+          throw error;
+        }
+        const userStarted = Boolean(current.syncRecovery?.[source]);
+        await updateCurrentScan(source, accountId, {
+          ...clearedScanState(),
+          ...historyFailureState(current, source, refused
+            ? "The network refused this scan. Wait a day, then retry."
+            : "The network had a problem. The next scheduled check tries again, or you can retry.",
+          recipe, undefined, !(refused && userStarted), false),
+          ...failedScanReport(current, source, "scan_timeout"),
+        });
+      } catch (failure) {
+        if (failure instanceof ScanSupersededError) return { ok: false, note: "superseded" };
+        throw failure;
+      }
+      clearScanTick();
+      return { ok: false, note: refused ? "refused" : "unusable-answers" };
     }
     if (error instanceof SourceAccountError && activeScan) {
       const current = await getState();

@@ -139,8 +139,8 @@ describe("scheduled retry after a passing failure", () => {
     expect((await state()).unreachedSources).toEqual({ [SOURCE]: false });
   });
 
-  // A scan whose list page keeps failing ends at the one-hour limit.
-  const timeOut = async (status: number | null, resync: boolean) => {
+  /** A scan whose list page keeps failing, run by as many ticks as an hour has. */
+  const anHourOf = async (list: () => Response, resync = false) => {
     const attempt = Date.now() - 2 * HOUR;
     await store({
       lastScanAttemptBySource: { [SOURCE]: attempt },
@@ -148,28 +148,54 @@ describe("scheduled retry after a passing failure", () => {
       scanInProgress: true, scanSource: SOURCE, scanPhaseIndex: 0, scanCursor: 0, scanItems: [],
       scanPhaseResults: { connLists: [], messages: [] }, scanStartedAt: Date.now(),
     });
-    answer = (path) => {
-      if (status === null) throw new TypeError("Failed to fetch");
-      return path === "/me" ? ok(path) : new Response("", { status });
-    };
-    await sw.continueScan().catch(() => undefined);
-    await chromeMock().storage.local.set({ scanStartedAt: attempt });
-    await sw.continueScan();
+    answer = (path) => (path === "/me" ? ok(path) : list());
+    for (let tick = 0; tick < 120; tick += 1) await sw.continueScan().catch(() => undefined);
     return attempt;
   };
+  const lists = () => requests.filter((path) => path !== "/me").length;
 
-  it.each([[429, false], [404, false], [503, false], [503, true]])(
-    "waits three days after a timeout where LinkedIn answered %i (Resync: %s)", async (status, resync) => {
-      const attempt = await timeOut(status, resync);
-      expect((await failure()).retryAt).toBe(attempt + 3 * DAY);
-      const sent = requests.length;
-      await chromeMock().storage.local.set(attemptedAgo(DAY + HOUR));
-      await scheduledCheck();
-      expect(requests).toHaveLength(sent);
-    });
+  it.each([429, 403, 404, 999])("asks for a page LinkedIn refused with %i only once, then waits three days", async (status) => {
+    const attempt = await anHourOf(() => ({ ok: false, status }) as Response);
+    expect(lists()).toBe(1);
+    expect((await failure()).retryAt).toBe(attempt + 3 * DAY);
+    const sent = requests.length;
+    await chromeMock().storage.local.set(attemptedAgo(DAY + HOUR));
+    await scheduledCheck();
+    expect(requests).toHaveLength(sent);
+  });
+
+  it.each([
+    ["a server error", () => new Response("", { status: 503 })],
+    ["an answer that isn't a list", () => new Response("<html>")],
+  ])("asks three times at most after %s, then waits three days", async (_, list) => {
+    const attempt = await anHourOf(list, true);
+    expect(lists()).toBe(3);
+    expect((await failure()).retryAt).toBe(attempt + 3 * DAY);
+  });
+
+  it("recovers when a page fails twice and then answers, and starts counting again on the next page", async () => {
+    const full = Response.json.bind(null, { elements: [{ p: "a" }, { p: "b" }] });
+    const answers = [
+      () => new Response("", { status: 503 }), () => new Response("", { status: 503 }), () => full(),
+      () => new Response("", { status: 503 }), () => new Response("", { status: 503 }), () => Response.json({ elements: [] }),
+    ];
+    await anHourOf(() => answers.shift()!());
+    expect(answers).toHaveLength(0);
+    expect(await failure()).toBeUndefined();
+    expect((await state()).pendingScans?.[SOURCE]).toBeTruthy();
+  });
+
+  it("keeps trying through a dropped connection, which never reaches LinkedIn", async () => {
+    await anHourOf(() => { throw new TypeError("Failed to fetch"); });
+    expect(await state()).toMatchObject({ scanInProgress: true });
+    answer = ok;
+    await sw.continueScan();
+    expect((await state()).pendingScans?.[SOURCE]).toBeTruthy();
+  });
 
   it("leaves a Resync that LinkedIn refused to the user for good", async () => {
-    await timeOut(429, true);
+    await anHourOf(() => new Response("", { status: 429 }), true);
+    expect(lists()).toBe(1);
     expect((await failure()).retryAt).toBeNull();
     const sent = requests.length;
     await chromeMock().storage.local.set(attemptedAgo(30 * DAY));
