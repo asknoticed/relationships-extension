@@ -1080,6 +1080,7 @@ export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResul
   if (scanRunning) return { ok: true, note: "already-running" };
   scanRunning = true;
   let lastRequestAnswered = false;
+  let sentHeaders: Record<string, string> | null = null;
   let activeScan: { source: string; accountId: string | null; recipe: ScanRecipe } | undefined;
   try {
     let unguardedFetch = deps.fetchImpl ?? globalThis.fetch;
@@ -1131,6 +1132,7 @@ export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResul
       clearScanTick();
       return { ok: false, needs: "network-signin" };
     }
+    sentHeaders = headers;
     await assertCurrent();
 
     let ownerAccount: { memberId: string; username: string } | undefined;
@@ -1419,10 +1421,16 @@ export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResul
     // The scan tick repeats a page that never got an answer. One the network
     // refused ends the scan at once, and one it keeps answering unusably after a
     // few tries, so a scan never repeats the same request for its whole hour.
-    if (activeScan && !(error instanceof SourceAccountError) && (error instanceof PageRefusedError || lastRequestAnswered)) {
+    // LinkedIn only: X's rate limit passes within the hour, and ending there
+    // would lose the pages already read on every attempt.
+    if (activeScan?.source === DEFAULT_SOURCE && !(error instanceof SourceAccountError) && (error instanceof PageRefusedError || lastRequestAnswered)) {
       const { source, accountId, recipe } = activeScan;
       const current = await getState();
-      const refused = error instanceof PageRefusedError;
+      // The site may re-issue its CSRF cookie between two pages: the next tick
+      // sends the new one, within the same few tries.
+      const headers = await buildCsrfHeaders(recipe).catch(() => null);
+      const refused = error instanceof PageRefusedError
+        && (!headers || JSON.stringify(headers) === JSON.stringify(sentHeaders));
       const failed = (current.scanRetryCount ?? 0) + 1;
       try {
         if (!refused && failed < MAX_UNUSABLE_ANSWERS) {
@@ -1433,7 +1441,9 @@ export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResul
         await updateCurrentScan(source, accountId, {
           ...clearedScanState(),
           ...historyFailureState(current, source, refused
-            ? "The network refused this scan. Wait a day, then retry."
+            ? userStarted
+              ? "The network refused this scan. Retry tomorrow."
+              : "The network refused this scan. The next scheduled check tries again."
             : "The network had a problem. The next scheduled check tries again, or you can retry.",
           recipe, undefined, !(refused && userStarted), false),
           ...failedScanReport(current, source, "scan_timeout"),

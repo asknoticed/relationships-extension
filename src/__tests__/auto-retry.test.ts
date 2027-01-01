@@ -193,6 +193,36 @@ describe("scheduled retry after a passing failure", () => {
     expect((await state()).pendingScans?.[SOURCE]).toBeTruthy();
   });
 
+  it("continues when LinkedIn re-issued its CSRF cookie between pages, at most twice", async () => {
+    let token = 0;
+    vi.mocked(chromeMock().cookies.get).mockImplementation(async ({ name }) => ({ name, value: `t${token}` }));
+    const refuseOnce = [() => { token += 1; return new Response("", { status: 403 }); }];
+    await anHourOf(() => refuseOnce.pop()?.() ?? Response.json({ elements: [] }), true);
+    expect(lists()).toBe(2);
+    expect((await state()).pendingScans?.[SOURCE]).toBeTruthy();
+
+    requests = [];
+    await chromeMock().storage.local.set({ pendingScans: {} });
+    await anHourOf(() => { token += 1; return new Response("", { status: 403 }); });
+    expect(lists()).toBe(3);
+  });
+
+  it("keeps an X list scan and its pages through X's rate limit", async () => {
+    const xRecipe = { ...recipe, source: "x", networkLabel: "X" };
+    let limited = true;
+    answer = (path) => path === "/me" ? ok(path) : path.includes("start=0") ? Response.json({ elements: [{ p: "a" }, { p: "b" }] })
+      : limited ? new Response("", { status: 429 }) : Response.json({ elements: [] });
+    await store({
+      recipe: xRecipe, recipes: { x: xRecipe }, scanInProgress: true, scanSource: "x", scanPhaseIndex: 0, scanCursor: 0,
+      scanItems: [], scanPhaseResults: { connLists: [], messages: [] }, scanStartedAt: Date.now(),
+    });
+    for (let tick = 0; tick < 10; tick += 1) await sw.continueScan().catch(() => undefined);
+    expect(await state()).toMatchObject({ scanInProgress: true, scanCursor: 2 });
+    limited = false;
+    await sw.continueScan();
+    expect((await state()).pendingScans?.x).toBeTruthy();
+  });
+
   it("leaves a Resync that LinkedIn refused to the user for good", async () => {
     await anHourOf(() => new Response("", { status: 429 }), true);
     expect(lists()).toBe(1);

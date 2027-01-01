@@ -63,8 +63,8 @@ harness swaps the global `chrome`):
   the attempt, the normal cadence, if the network answered anything (`scanAnswer`); one day only for the first failure
   in a row that never got an answer. So retries never exceed the normal schedule. Opening Activity
   (`scanNow` from noticed) doesn't restart a failed LinkedIn sync either. `retryAt: null` (signed out, refused,
-  another account, page limits, a Resync the network refused) still waits for the user. A refused page (4xx, LinkedIn's
-  999) ends the scan at the first answer and an unusable one (5xx, not a list) at the third; only a page that never got
+  another account, page limits, a Resync the network refused) still waits for the user. On LinkedIn a refused page (4xx, 999)
+  ends the scan at the first answer (unless the CSRF cookie changed since) and an unusable one (5xx, not a list) at the third; only a page that never got
   an answer is repeated by the tick for the whole hour. Failures stored before 1.8.1 as
   `account_unavailable` or timed out can't be told apart, so an update gives each one normal scheduled attempt.
 
