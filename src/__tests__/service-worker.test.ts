@@ -107,7 +107,7 @@ describe("source owner binding", () => {
     if(mode.startsWith("session"))vi.mocked(chrome.cookies.get).mockImplementation(async({name})=>{if(name==="session" && (++checks>1 || mode==="session"))throw new Error("cookie service unavailable");return {name,value:"abc"};});
     const fetchImpl=vi.fn(async()=>{if(mode==="transport")throw new TypeError("offline");return new Response("invalid-json");});
     await expect(sw.continueScan({fetchImpl:fetchImpl as typeof fetch})).resolves.toMatchObject({ok:false,note:"source-account-failed"});
-    expect(await chrome.storage.local.get(null)).toMatchObject({scanInProgress:false,scanFailures:{linkedin_extension:{message:expect.stringContaining("verify")}}});
+    expect(await chrome.storage.local.get(null)).toMatchObject({scanInProgress:false,scanFailures:{linkedin_extension:mode==="transport"?{message:expect.stringContaining("reach the network"),retryAt:expect.any(Number)}:{message:expect.stringContaining("verify"),retryAt:null}}});
   });
   const ownerAccountSource = { listPathTemplate: "/me", idPath: "me.id", usernamePath: "me.handle" };
   beforeEach(() => { sw.registerListeners(); });

@@ -230,11 +230,18 @@ export type State = {
    * relays re-pairs it; `pair` clears the flag.
    */
   needsRecipe?: boolean | null;
+  /** How the network last answered the running scan; absent until it does. */
+  scanAnswer?: "ok" | "error" | "refused" | null;
+  /** Networks whose last failed scan never got an answer (retry cadence). */
+  unreachedSources?: Record<string, boolean> | null;
   /** Actionable failures and metadata-only checkpoints, scoped to this account. */
   scanFailures?: Record<string, {
     message: string;
     /** Absent on failures recorded before 1.3.5. */
     reason?: ScanFailureReason;
+    /** When the scheduled check tries again by itself; null when only the user
+     * can retry. Absent on failures recorded before 1.8.1. */
+    retryAt?: number | null;
     checkpoint?: XHistoryCheckpoint;
     resume?: {
       accountId: string;
@@ -300,6 +307,8 @@ const KEYS: (keyof State)[] = [
   "scanStartedAt",
   "needsRecipe",
   "scanFailures",
+  "scanAnswer",
+  "unreachedSources",
   "failedScanReports",
   "scanRetryCount",
   "scanRetryAt",

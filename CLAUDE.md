@@ -57,6 +57,16 @@ harness swaps the global `chrome`):
 - `onAlarm` — every six hours, syncs each granted network that `scanDue` says is due: three days
   after its own last confirmed sync, and never within 24 hours of its last attempt. Then it may start the
   day's older-conversations session (below).
+  **Passing failures retry by themselves (1.8.1).** Nothing starts offline (`navigator.onLine`): a requested scan waits in
+  `scanQueue` without recording an attempt, and a running one waits for the connection. A scan ended by an unreachable
+  network, a 5xx or the one-hour timeout stores `scanFailures[source].retryAt`, which `scanDue` honours: three days after
+  the attempt, the normal cadence, if the network answered anything (`scanAnswer`); one day only for the first failure
+  in a row that never got an answer. So retries never exceed the normal schedule. Opening Activity
+  (`scanNow` from noticed) doesn't restart a failed LinkedIn sync either. `retryAt: null` (signed out, refused,
+  another account, page limits, a Resync the network refused) still waits for the user. On LinkedIn a refused page (4xx, 999)
+  ends the scan at the first answer (unless the CSRF cookie changed since) and an unusable one (5xx, not a list) at the third; only a page that never got
+  an answer is repeated by the tick for the whole hour. Failures stored before 1.8.1 as
+  `account_unavailable` or timed out can't be told apart, so an update gives each one normal scheduled attempt.
 
 `runScan` composes the pure libs: `cookies.ts` (read the session cookie → CSRF header) → `fetch-engine.ts`
 (`scanConnections`: paced, jittered, page-capped pagination; test mode caps to 2 requests) → `recipe.ts`

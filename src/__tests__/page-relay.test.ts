@@ -400,7 +400,7 @@ describe("recipe freshness", () => {
     await expect(sw.continueScan({
       fetchImpl: async () => new Response("gone", { status: 404 }),
       sleep: async () => {},
-    })).rejects.toThrow();
+    })).resolves.toMatchObject({ note: "refused" });
     expect((await send({ type: "getRelayWork", accountId: ACCOUNT_ID })).needsRecipe).toBe(true);
 
     await send({ type: "pair", recipe, recipes: [recipe], account });

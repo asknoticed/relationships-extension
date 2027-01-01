@@ -547,7 +547,7 @@ function clearedScanState(extra?: { needs?: "network-signin" }): Partial<State> 
     scanCursor: null,
     scanItems: null,
     scanPhaseResults: null,
-    scanSelfId: null, scanOwnerAccount: null, scanSourceSessionHash: null,
+    scanSelfId: null, scanOwnerAccount: null, scanSourceSessionHash: null, scanAnswer: null,
     scanStartedAt: null,
     scanRetryCount: 0,
     scanRetryAt: null,
@@ -585,12 +585,18 @@ async function clearCurrentScan(
   extra?: { needs?: "network-signin" },
 ): Promise<void> {
   const state = await getState();
-  const failure = recipesOf(state)[source]?.messages?.xHistory || state.syncRecovery?.[source]
-    ? historyFailureState(state, source, extra?.needs === "network-signin"
-      ? "Sign in to the network, then retry the scan."
-      : "History collection timed out. Retry the scan.")
-    : {};
-  const reason: ScanFailureReason = extra?.needs === "network-signin" ? "network_signin" : "scan_timeout";
+  const signedOut = extra?.needs === "network-signin";
+  const userStarted = Boolean(state.syncRecovery?.[source]);
+  const failure = signedOut
+    // Signed out midway, a scheduled scan that had read something also waits its
+    // normal cadence; one that read nothing starts on the next sign-in.
+    ? recipesOf(state)[source]?.messages?.xHistory || userStarted || state.scanAnswer
+      ? historyFailureState(state, source, "Sign in to the network, then retry the scan.", undefined, undefined,
+        source === DEFAULT_SOURCE && !userStarted) : {}
+    // A refusal ends the user's Resync until they try again. A scheduled scan
+    // comes back at its normal cadence, when noticed may serve a fixed recipe.
+    : historyFailureState(state, source, SCAN_TIMEOUT_MESSAGE, undefined, undefined, !(userStarted && state.scanAnswer === "refused"));
+  const reason: ScanFailureReason = signedOut ? "network_signin" : "scan_timeout";
   await updateCurrentScan(source, accountId, { ...clearedScanState(extra), ...failure, ...failedScanReport(state, source, reason) });
 }
 
@@ -599,24 +605,80 @@ class HistoryFetchError extends Error {
   get transient() { return this.status === 0 || this.status === 429 || this.status >= 500; }
 }
 
+const SCAN_TIMEOUT_MESSAGE = "History collection timed out. Retry the scan.";
+
+/**
+ * When the scheduled check may repeat a scan that a passing problem ended. One
+ * the network answered at all waits its normal cadence, so retries never add up
+ * to more requests than regular syncs. One that never reached it is tried the
+ * next day, but only the first time in a row: a browser also reports a refused
+ * sign-in (a redirect loop) as unreachable.
+ */
+function passingFailureState(state: Partial<State>, source: string): { retryAt: number; unreached: boolean } {
+  const unreached = !state.scanAnswer;
+  const wait = unreached && !state.unreachedSources?.[source] ? LINKEDIN_MIN_SCAN_INTERVAL_MS : SCAN_PERIOD_MS;
+  return { retryAt: (state.lastScanAttemptBySource?.[source] ?? Date.now()) + wait, unreached };
+}
+
+const isServerError = (status: number): boolean => status >= 500 && status < 600;
+
+/** The network would not serve a page (LinkedIn also answers 999). Asking again
+ * right away cannot help, so the scan ends at the first one. */
+class PageRefusedError extends Error {}
+
+/** How often in a row a scan repeats a page the network answered unusably. */
+const MAX_UNUSABLE_ANSWERS = 3;
+
+function assertPageAnswered(response: Response, kind: string): void {
+  if (response.ok) return;
+  const message = `${kind} page fetch failed: ${response.status}`;
+  throw isServerError(response.status) ? new Error(message) : new PageRefusedError(message);
+}
+
+/** Remember how the network last answered, so an ended scan can tell why. */
+function recordAnswers(fetchImpl: typeof fetch, source: string, accountId: string | null): typeof fetch {
+  return async (input, init) => {
+    const response = await fetchImpl(input, init);
+    const answer = response.ok ? "ok" : isServerError(response.status) ? "error" : "refused";
+    const state = await getState();
+    if (state.scanAnswer !== answer) {
+      await updateCurrentScan(source, accountId, {
+        scanAnswer: answer, unreachedSources: { ...state.unreachedSources, [source]: false },
+      }).catch(() => undefined);
+    }
+    return response;
+  };
+}
+
+/** `passing`: nothing for the user to fix, so the scheduled check tries again. */
 function historyFailureState(
   state: Partial<State>, source: string, message: string, recipe = recipesOf(state)[source], reason?: ScanFailureReason,
+  passing = false, keepCheckpoint = true,
 ): Partial<State> {
-  const checkpoint = state.scanItems?.[0] as XHistoryCheckpoint | undefined;
+  const checkpoint = keepCheckpoint ? state.scanItems?.[0] as XHistoryCheckpoint | undefined : undefined;
   const accountId = accountKey(state.account);
+  const resume = checkpoint?.version === 1 && accountId && recipe && state.scanPhaseIndex != null && state.scanPhaseResults
+    ? { accountId, recipe, phaseIndex: state.scanPhaseIndex, phaseResults: state.scanPhaseResults } : undefined;
+  const retry = passing ? passingFailureState(state, source) : null;
   return {
+    ...(retry?.unreached ? { unreachedSources: { ...state.unreachedSources, [source]: true } } : {}),
     ...(state.syncRecovery?.[source] ? { syncRecovery: { ...state.syncRecovery, [source]: { ...state.syncRecovery[source], status: "needs_attention", retryAt: undefined } } } : {}),
     scanFailures: { ...state.scanFailures, [source]: {
-    message, ...(reason ? { reason } : {}), ...(checkpoint?.version === 1 ? { checkpoint } : {}),
-    ...(checkpoint?.version === 1 && accountId && recipe && state.scanPhaseIndex != null && state.scanPhaseResults
-      ? { resume: { accountId, recipe, phaseIndex: state.scanPhaseIndex, phaseResults: state.scanPhaseResults } } : {}),
+    message, retryAt: retry?.retryAt ?? null,
+    ...(reason ? { reason } : {}), ...(checkpoint?.version === 1 ? { checkpoint } : {}),
+    ...(resume ? { resume } : {}),
   } } };
 }
 
 function resetSourceFailure(state: Partial<State>, source: string): Partial<State> {
   const failures = { ...state.scanFailures };
-  delete failures[source];
-  return { scanFailures: failures, scanRetryCount: 0, scanRetryAt: null };
+  const recovery = { ...state.syncRecovery };
+  for (const alias of sourceAliases(source)) {
+    // The automatic retry replaces the user's Resync that a passing failure ended.
+    if (failures[alias]?.retryAt != null) delete recovery[alias];
+    delete failures[alias];
+  }
+  return { scanFailures: failures, syncRecovery: recovery, scanRetryCount: 0, scanRetryAt: null };
 }
 
 /** Restore the exact failed scan only for its noticed account and recipe.
@@ -650,6 +712,9 @@ function historyFailureMessage(error: unknown): string {
   return "We couldn't finish this import. Try again.";
 }
 
+function isOffline(): boolean {
+  return globalThis.navigator?.onLine === false;
+}
 function armScanTick(): void {
   chrome.alarms.create(SCAN_TICK_ALARM, { periodInMinutes: SCAN_TICK_PERIOD_MINUTES });
 }
@@ -1014,9 +1079,11 @@ async function runLinkedInMessageEventsPass(
 export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResult> {
   if (scanRunning) return { ok: true, note: "already-running" };
   scanRunning = true;
+  let lastRequestAnswered = false;
+  let sentHeaders: Record<string, string> | null = null;
   let activeScan: { source: string; accountId: string | null; recipe: ScanRecipe } | undefined;
   try {
-    const unguardedFetch = deps.fetchImpl ?? globalThis.fetch;
+    let unguardedFetch = deps.fetchImpl ?? globalThis.fetch;
     let fetchImpl = unguardedFetch;
     const sleep = deps.sleep ?? realSleep;
     const now = deps.nowMs ?? (() => Date.now());
@@ -1038,6 +1105,13 @@ export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResul
     }
     const scanAccountId = normalizeAccountKey(state.scanAccountId) ?? accountKey(state.account);
     activeScan = { source: scanSource, accountId: scanAccountId, recipe };
+    const recorded = recordAnswers(unguardedFetch, scanSource, scanAccountId);
+    fetchImpl = unguardedFetch = async (input, init) => {
+      lastRequestAnswered = false;
+      const response = await recorded(input, init);
+      lastRequestAnswered = true;
+      return response;
+    };
     const assertCurrent = () => assertCurrentScan(scanSource, scanAccountId);
     if (state.scanAccountId !== scanAccountId) {
       await updateCurrentScan(scanSource, scanAccountId, { scanAccountId });
@@ -1048,6 +1122,9 @@ export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResul
       clearScanTick();
       return { ok: false, note: "stale" };
     }
+    // Nothing can be read without a connection: keep the scan where it is, and
+    // the tick continues it once the computer is back online.
+    if (isOffline()) return { ok: true, note: "offline" };
 
     const headers = await buildCsrfHeaders(recipe);
     if (!headers) {
@@ -1055,6 +1132,7 @@ export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResul
       clearScanTick();
       return { ok: false, needs: "network-signin" };
     }
+    sentHeaders = headers;
     await assertCurrent();
 
     let ownerAccount: { memberId: string; username: string } | undefined;
@@ -1168,7 +1246,9 @@ export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResul
               return { ok: false, note: "history-retrying" };
             }
             await updateCurrentScan(scanSource, scanAccountId, {
-              ...clearedScanState(), ...historyFailureState(current, scanSource, historyFailureMessage(error), recipe),
+              ...clearedScanState(), ...historyFailureState(current, scanSource, historyFailureMessage(error), recipe, undefined,
+                error instanceof SourceAccountError ? error.passing
+                  : error instanceof HistoryFetchError && (error.status === 0 || error.status >= 500)),
               ...failedScanReport(current, scanSource, "history_failed"),
             });
             clearScanTick();
@@ -1183,7 +1263,7 @@ export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResul
                 credentials: "include",
                 headers,
               });
-              if (!res.ok) throw new Error(`messages page fetch failed: ${res.status}`);
+              assertPageAnswered(res, "messages");
               const json = await res.json();
               if (!selfId && m.selfIdPath) selfId = String(getByPath(json, m.selfIdPath) ?? "");
               const items = extractMessages(json, m.messageFieldMap, selfId, m.excludeUnreplied ?? false);
@@ -1203,6 +1283,7 @@ export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResul
                 scanCursor: nextCursor,
                 scanItems: its,
                 scanSelfId: selfId,
+                scanRetryCount: 0,
               });
             },
           });
@@ -1221,7 +1302,7 @@ export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResul
               credentials: "include",
               headers,
             });
-            if (!res.ok) throw new Error(`scan page fetch failed: ${res.status}`);
+            assertPageAnswered(res, "scan");
             const json = await res.json();
             const items = applyFieldMap(json, recipe.fieldMap, recipe.xUserFieldMap);
             const raw = getByPath(json, recipe.fieldMap.elementsPath);
@@ -1243,6 +1324,7 @@ export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResul
               scanCursor: nextCursor,
               scanItems: its,
               scanSelfId: selfId,
+              scanRetryCount: 0,
             });
           },
         });
@@ -1259,6 +1341,7 @@ export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResul
         scanItems: [],
         scanPhaseResults: results,
         scanSelfId: selfId,
+        scanRetryCount: 0,
       });
     }
 
@@ -1331,9 +1414,46 @@ export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResul
     if (error instanceof ScanSupersededError) return { ok: false, note: "superseded" };
     if (!(error instanceof SourceAccountError)) {
       // A target that refuses a page (4xx) or answers in a shape the recipe
-      // can't map points at a stale recipe. The scan tick retries; meanwhile
-      // the next signed-in noticed page re-pairs with a fresh one.
+      // can't map points at a stale recipe: the next signed-in noticed page
+      // re-pairs with a fresh one.
       await setState({ needsRecipe: true }).catch(() => undefined);
+    }
+    // The scan tick repeats a page that never got an answer. One the network
+    // refused ends the scan at once, and one it keeps answering unusably after a
+    // few tries, so a scan never repeats the same request for its whole hour.
+    // LinkedIn only: X's rate limit passes within the hour, and ending there
+    // would lose the pages already read on every attempt.
+    if (activeScan?.source === DEFAULT_SOURCE && !(error instanceof SourceAccountError) && (error instanceof PageRefusedError || lastRequestAnswered)) {
+      const { source, accountId, recipe } = activeScan;
+      const current = await getState();
+      // The site may re-issue its CSRF cookie between two pages: the next tick
+      // sends the new one, within the same few tries.
+      const headers = await buildCsrfHeaders(recipe).catch(() => null);
+      const refused = error instanceof PageRefusedError
+        && (!headers || JSON.stringify(headers) === JSON.stringify(sentHeaders));
+      const failed = (current.scanRetryCount ?? 0) + 1;
+      try {
+        if (!refused && failed < MAX_UNUSABLE_ANSWERS) {
+          await updateCurrentScan(source, accountId, { scanRetryCount: failed });
+          throw error;
+        }
+        const userStarted = Boolean(current.syncRecovery?.[source]);
+        await updateCurrentScan(source, accountId, {
+          ...clearedScanState(),
+          ...historyFailureState(current, source, refused
+            ? userStarted
+              ? "The network refused this scan. Retry tomorrow."
+              : "The network refused this scan. The next scheduled check tries again."
+            : "The network had a problem. The next scheduled check tries again, or you can retry.",
+          recipe, undefined, !(refused && userStarted), false),
+          ...failedScanReport(current, source, "scan_timeout"),
+        });
+      } catch (failure) {
+        if (failure instanceof ScanSupersededError) return { ok: false, note: "superseded" };
+        throw failure;
+      }
+      clearScanTick();
+      return { ok: false, note: refused ? "refused" : "unusable-answers" };
     }
     if (error instanceof SourceAccountError && activeScan) {
       const current = await getState();
@@ -1341,7 +1461,7 @@ export async function continueScan(deps: RunScanDeps = {}): Promise<RunScanResul
       try {
         await updateCurrentScan(activeScan.source, activeScan.accountId, {
           ...clearedScanState(),
-          ...historyFailureState({ ...current, scanItems: null }, activeScan.source, message, activeScan.recipe, `account_${error.reason}`),
+          ...historyFailureState(current, activeScan.source, message, activeScan.recipe, `account_${error.reason}`, error.passing, false),
           ...failedScanReport(current, activeScan.source, `account_${error.reason}`),
         });
       } catch (failure) {
@@ -1443,7 +1563,7 @@ async function finalizeScan(
       scanCursor: null,
       scanItems: null,
       scanPhaseResults: null,
-      scanSelfId: null, scanOwnerAccount: null, scanSourceSessionHash: null,
+      scanSelfId: null, scanOwnerAccount: null, scanSourceSessionHash: null, scanAnswer: null,
       scanStartedAt: null,
     } as const;
 
@@ -1500,7 +1620,7 @@ export async function runScan(source?: string, deps: RunScanDeps = {}): Promise<
       scanCursor: null,
       scanItems: [],
       scanPhaseResults: { connLists: [], messages: [] },
-      scanSelfId: null, scanOwnerAccount: null, scanSourceSessionHash: null,
+      scanSelfId: null, scanOwnerAccount: null, scanSourceSessionHash: null, scanAnswer: null,
       scanStartedAt: now(),
       needs: null,
       ...retrySourceState(current, src),
@@ -1583,11 +1703,17 @@ async function initializeScanPlan(
     if (latest) return latest;
     const cooldown = scanCooldown(state, first);
     if (cooldown) return cooldown;
+    // Offline: wait in the queue, so the attempt isn't spent on nothing.
+    if (isOffline()) {
+      await setState({ scanQueue: eligible });
+      armScanTick();
+      return { ok: true, status: "started" } as const;
+    }
     await setState({
       scanInProgress: true, scanSource: first, scanQueue: eligible.slice(1),
       scanAccountId: accountKey(state.account), scanPhaseIndex: 0, scanCursor: null,
       scanItems: [], scanPhaseResults: { connLists: [], messages: [] },
-      scanSelfId: null, scanOwnerAccount: null, scanSourceSessionHash: null,
+      scanSelfId: null, scanOwnerAccount: null, scanSourceSessionHash: null, scanAnswer: null,
       scanStartedAt: Date.now(),
       lastScanAttemptBySource: { ...state.lastScanAttemptBySource, [first]: Date.now() },
       needs: null, ...retrySourceState(state, first),
@@ -1599,6 +1725,11 @@ async function initializeScanPlan(
 
 async function drainScanQueue(): Promise<void> {
   for (;;) {
+    if (isOffline()) {
+      // The tick starts the queue once the computer is back online.
+      if ((await getState()).scanQueue?.length) armScanTick();
+      return;
+    }
     const next = await withAccountStateMutation(async () => {
       const state = await getState();
       if (state.scanInProgress) return null;
@@ -1628,7 +1759,7 @@ async function drainScanQueue(): Promise<void> {
         scanCursor: null,
         scanItems: [],
         scanPhaseResults: { connLists: [], messages: [] },
-        scanSelfId: null, scanOwnerAccount: null, scanSourceSessionHash: null,
+        scanSelfId: null, scanOwnerAccount: null, scanSourceSessionHash: null, scanAnswer: null,
         scanStartedAt: Date.now(),
         needs: null,
         ...retrySourceState(state, candidate),
@@ -1676,13 +1807,14 @@ function scanDue(state: Partial<State>, source: string): boolean {
 /** When scanDue next becomes true for a source; null when it has no history. */
 function nextScanDueAt(state: Partial<State>, source: string): number | null {
   // Old installations recorded only the shared start time.
-  if (state.lastScanBySource == null && state.lastScanAttemptBySource == null)
-    return state.lastScanStartedAt == null ? null : state.lastScanStartedAt + SCAN_PERIOD_MS;
+  const legacy = state.lastScanBySource == null && state.lastScanAttemptBySource == null ? state.lastScanStartedAt : null;
   const synced = state.lastScanBySource?.[source]?.at;
   const attempted = state.lastScanAttemptBySource?.[source];
   const due = [
+    legacy == null ? null : legacy + SCAN_PERIOD_MS,
     synced == null ? null : synced + SCAN_PERIOD_MS,
     attempted == null ? null : attempted + LINKEDIN_MIN_SCAN_INTERVAL_MS,
+    ...sourceAliases(source).map((alias) => state.scanFailures?.[alias]?.retryAt),
   ].filter((at): at is number => at != null);
   return due.length ? Math.max(...due) : null;
 }
@@ -1697,9 +1829,12 @@ async function dueAutoScanSources(state: Partial<State>): Promise<string[]> {
     // a failure and start LinkedIn's daily cooldown; signing in starts the scan
     // instead (cookies.onChanged).
     if ((await isSignedIn(recipes[src]!)) === false) continue;
-    // A terminal failure requires a user retry (or a fresh permission grant).
-    // Re-pairing and scheduled scans must not restart the failed checkpoint.
-    if (aliases.some((alias) => state.scanFailures?.[alias] || state.syncRecovery?.[alias])) continue;
+    // A failure the user has to fix requires a user retry (or a fresh permission
+    // grant). Re-pairing and scheduled scans must not restart the failed
+    // checkpoint. One that passes by itself is tried again when scanDue says so.
+    const failures = aliases.flatMap((alias) => state.scanFailures?.[alias] ?? []);
+    if (failures.some(({ retryAt }) => retryAt == null)) continue;
+    if (!failures.length && aliases.some((alias) => state.syncRecovery?.[alias])) continue;
     // A pending payload means this source already scanned and its first-party
     // handoff has not confirmed yet. Re-scanning it cannot help: it only replaces
     // the pending payload and opens another handoff tab. This state guard is
@@ -1713,6 +1848,8 @@ async function dueAutoScanSources(state: Partial<State>): Promise<string[]> {
 }
 
 async function autoScanGrantedSources(): Promise<void> {
+  // Starting offline would only record an attempt that postpones the next one.
+  if (isOffline()) return;
   const state = await getState();
   if (state.scanInProgress || (state.scanQueue?.length ?? 0) > 0) return;
   const targets = await dueAutoScanSources(state);
@@ -1847,7 +1984,7 @@ export async function driveLinkedInHistory(
       if (!history?.session) void chrome.alarms.clear(HISTORY_TICK_ALARM);
       return;
     }
-    if (globalThis.navigator?.onLine === false) return;
+    if (isOffline()) return;
     const signedIn = await isSignedIn(recipe);
     const headers = signedIn === false ? null : await buildCsrfHeaders(recipe);
     if (!headers) {
@@ -1875,7 +2012,7 @@ export async function driveLinkedInHistory(
     const assertAllowed = async () => {
       state = await getState();
       context = await historyContext(state);
-      if (!context || context.accountId !== accountId || globalThis.navigator?.onLine === false) throw new HistoryYield();
+      if (!context || context.accountId !== accountId || isOffline()) throw new HistoryYield();
     };
     try {
       const open = history!;
@@ -2022,6 +2159,26 @@ async function recoverFailedUpload(message: {
   });
   if (result.ok) void drainScanQueue();
   return result;
+}
+
+/**
+ * Before 1.8.1 a passing failure (no internet, a computer asleep) waited for a
+ * manual retry like any other. Give those a date, a normal sync period after
+ * their attempt, so the scheduled check picks them up.
+ */
+async function scheduleLegacyPassingFailures(): Promise<void> {
+  await withAccountStateMutation(async () => {
+    const state = await getState();
+    const scanFailures = { ...state.scanFailures };
+    let changed = false;
+    for (const [source, failure] of Object.entries(scanFailures)) {
+      if (failure.retryAt !== undefined) continue;
+      if (failure.reason !== "account_unavailable" && failure.message !== SCAN_TIMEOUT_MESSAGE) continue;
+      scanFailures[source] = { ...failure, retryAt: (state.lastScanAttemptBySource?.[source] ?? Date.now()) + SCAN_PERIOD_MS };
+      changed = true;
+    }
+    if (changed) await setState({ scanFailures });
+  });
 }
 
 /**
@@ -2208,6 +2365,11 @@ async function handleExternal(
           // Signed out stops here, before any attempt is recorded, so the page
           // can stay quiet for people who do not use the network.
           beforeStart: async () => {
+            // noticed sends this by itself when Activity opens, so a failed
+            // LinkedIn sync still waits for its retry date or a Resync.
+            const failure = (await getState()).scanFailures?.[scanSource];
+            if (scanSource === DEFAULT_SOURCE && failure && (failure.retryAt == null || Date.now() < failure.retryAt))
+              return "request_failed";
             if (!(await grantedSources({ [scanSource]: recipe })).includes(scanSource))
               return "permission_required";
             const signedIn = await isSignedIn(recipe);
@@ -2306,7 +2468,7 @@ async function handleExternal(
                 scanCursor: null,
                 scanItems: null,
                 scanPhaseResults: null,
-                scanSelfId: null, scanOwnerAccount: null, scanSourceSessionHash: null,
+                scanSelfId: null, scanOwnerAccount: null, scanSourceSessionHash: null, scanAnswer: null,
                 scanStartedAt: null,
                 syncTabId: null,
                 syncTabIds: {},
@@ -2625,6 +2787,7 @@ export function registerListeners(): void {
     void (async () => {
       await recoverObsoleteHistory();
       await releaseLegacySessionFailures();
+      await scheduleLegacyPassingFailures();
       const existing = await chrome.alarms.get(SCAN_ALARM);
       if (existing && existing.periodInMinutes === SCAN_CHECK_PERIOD_MINUTES) return;
       // Check soon: a network that is already overdue catches up now instead of
@@ -2661,7 +2824,8 @@ export function registerListeners(): void {
       void (async () => {
         const { scanInProgress, scanStartedAt, scanSource, scanAccountId, account } = await getState();
         if (!scanInProgress) {
-          clearScanTick();
+          if (!isOffline()) clearScanTick();
+          await drainScanQueue();
           return;
         }
         if (isScanStale(scanStartedAt, Date.now())) {
